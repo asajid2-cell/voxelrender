@@ -1,0 +1,2 @@
+# Removed in this cleanup; allowlisted so the deleting commit can be pushed.
+agent-artifact-path:VENPOD/perf/LOOPS.md
