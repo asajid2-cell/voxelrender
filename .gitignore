@@ -5,7 +5,6 @@
 
 # Build outputs
 build/
-VENPOD/build/
 **/build/
 out/
 bin/
@@ -36,18 +35,12 @@ CMakeUserPresets.json
 *.dmp
 *.pdb
 *.vsed
+*.bin
 imgui.ini
-.codex-video-frames/
 .venpod_shader_cache/
 **/.venpod_shader_cache/
-venpod_far_svo_cache_*.bin
-VENPOD/venpod_far_svo_cache_*.bin
-VENPOD/venpod_capture.png
-VENPOD/build/bin/venpod_runtime.log
-VENPOD/build/logs/
 VENPOD/captures/
-VENPOD/logs/
-VENPOD/nul
+VENPOD/build/bin/venpod_runtime.log
 
 # Local agent/editor state
 .claude/
@@ -64,13 +57,3 @@ __pycache__/
 # OS noise
 Thumbs.db
 Desktop.ini
-
-# Dev-session artifacts (ledgers, scratch, checkpoints)
-VENPOD/tmp/
-VENPOD/LOOPS.md
-VENPOD/TANDEM.md
-imgui.ini
-**/imgui.ini
-*.bin
-refactor.md
-VENPOD/docs/assets/
