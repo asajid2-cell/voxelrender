@@ -105,6 +105,11 @@ struct ExactSurfaceNonCoverageAuditSample {
     glm::vec3 midWorld{0.0f};
 };
 
+struct MidUnderlayAuditPixel {
+    int32_t pixelX = 0;
+    int32_t pixelY = 0;
+};
+
 struct ExactRequestLifecycleAuditSample {
     uint32_t frame = 0;
     std::string region;
@@ -214,6 +219,49 @@ static int32_t ParseIntOr(const std::string& value, int32_t fallback) {
     errno = 0;
     const long parsed = std::strtol(value.c_str(), &end, 10);
     return end != value.c_str() && errno != ERANGE ? static_cast<int32_t>(parsed) : fallback;
+}
+
+static std::vector<MidUnderlayAuditPixel> LoadMidUnderlayAuditPixels(
+    const std::filesystem::path& inputPath,
+    uint32_t maxPixels)
+{
+    std::vector<MidUnderlayAuditPixel> pixels;
+    std::ifstream input(inputPath);
+    if (!input) {
+        spdlog::warn("Mid underlay audit could not open pixel input {}", inputPath.string());
+        return pixels;
+    }
+    std::string headerLine;
+    if (!std::getline(input, headerLine)) {
+        return pixels;
+    }
+    const std::vector<std::string> header = SplitCsvLine(headerLine);
+    std::unordered_map<std::string, size_t> column;
+    for (size_t i = 0; i < header.size(); ++i) {
+        column[header[i]] = i;
+    }
+    auto get = [&](const std::vector<std::string>& row, const char* name) -> std::string {
+        const auto it = column.find(name);
+        return it != column.end() && it->second < row.size() ? row[it->second] : std::string();
+    };
+    std::string line;
+    while (std::getline(input, line)) {
+        if (line.empty()) {
+            continue;
+        }
+        const std::vector<std::string> row = SplitCsvLine(line);
+        MidUnderlayAuditPixel pixel;
+        pixel.pixelX = ParseIntOr(get(row, "pixelX"), -1);
+        pixel.pixelY = ParseIntOr(get(row, "pixelY"), -1);
+        if (pixel.pixelX < 0 || pixel.pixelY < 0) {
+            continue;
+        }
+        pixels.push_back(pixel);
+        if (maxPixels != 0u && pixels.size() >= maxPixels) {
+            break;
+        }
+    }
+    return pixels;
 }
 
 static std::vector<ExactSurfaceNonCoverageAuditSample> LoadExactSurfaceNonCoverageAuditSamples(
@@ -450,6 +498,1198 @@ static bool RayIntersectsSparseSurfaceFace(
     if (outT) *outT = t;
     if (outHit) *outHit = hit;
     return true;
+}
+
+static uint32_t AppendMidUnderlayExactContractAuditSamples(
+    const Simulation::SparseClipmapTileCache& midClipmap,
+    std::vector<ExactSurfaceNonCoverageAuditSample>& outSamples,
+    uint32_t frameIndex,
+    const glm::vec3& cameraPos,
+    const glm::vec3& cameraForward,
+    const glm::vec3& cameraRight,
+    const glm::vec3& cameraUp,
+    float fovYRadians,
+    float aspectRatio,
+    uint32_t viewportWidth,
+    uint32_t viewportHeight,
+    float publicExactMaxDistance,
+    bool useXzSurfaceClip,
+    float midMinDistance,
+    float midMaxDistance,
+    uint32_t maxSamples,
+    uint32_t candidateStride)
+{
+    if (maxSamples == 0u ||
+        publicExactMaxDistance <= 0.0f ||
+        viewportWidth == 0u ||
+        viewportHeight == 0u ||
+        aspectRatio <= 0.0f) {
+        return 0u;
+    }
+
+    std::vector<Simulation::MidMeshGpuExtractDirtyTile> tiles;
+    midClipmap.CollectAllResidentMidMeshGpuExtractTiles(tiles);
+    if (tiles.empty()) {
+        return 0u;
+    }
+
+    const float tanHalfFov = std::tan(fovYRadians * 0.5f);
+    if (!std::isfinite(tanHalfFov) || tanHalfFov <= 0.0f) {
+        return 0u;
+    }
+
+    const uint32_t stride = std::max(1u, candidateStride);
+    uint32_t candidateIndex = 0u;
+    uint32_t appended = 0u;
+    std::unordered_set<uint64_t> occupiedScreenCells;
+    std::vector<Simulation::SparseSurfaceFace> faces;
+
+    auto clipMetric = [&](const glm::vec3& world) -> float {
+        const glm::vec3 cameraToWorld = world - cameraPos;
+        return useXzSurfaceClip
+            ? glm::length(glm::vec2(cameraToWorld.x, cameraToWorld.z))
+            : glm::length(cameraToWorld);
+    };
+
+    for (const Simulation::MidMeshGpuExtractDirtyTile& tile : tiles) {
+        if (appended >= maxSamples) {
+            break;
+        }
+        if (!midClipmap.GetMidMeshTileCacheFacesBySlot(tile.slot, faces)) {
+            continue;
+        }
+        for (const Simulation::SparseSurfaceFace& face : faces) {
+            if (appended >= maxSamples) {
+                break;
+            }
+            const uint32_t extent = std::max(
+                Simulation::SparseSurfacePayloadWidth(face.payload),
+                Simulation::SparseSurfacePayloadHeight(face.payload));
+            if (extent < 4u) {
+                continue;
+            }
+
+            const glm::vec3 center = SparseSurfaceFaceCenter(face);
+            const float publicMetric = clipMetric(center);
+            if (publicMetric > publicExactMaxDistance) {
+                continue;
+            }
+            if (midMaxDistance > 0.0f && publicMetric > midMaxDistance) {
+                continue;
+            }
+            if (midMinDistance > 0.0f && publicMetric < midMinDistance) {
+                continue;
+            }
+
+            const glm::vec3 cameraToFace = center - cameraPos;
+            const float distance = glm::length(cameraToFace);
+            if (!std::isfinite(distance) || distance <= 0.001f) {
+                continue;
+            }
+            const uint32_t direction = Simulation::SparseSurfacePayloadDirection(face.payload);
+            const glm::vec3 normal = SparseSurfaceFaceNormal(direction);
+            const float frontFacing = glm::dot(normal, -cameraToFace / distance);
+            if (frontFacing < -0.0001f) {
+                continue;
+            }
+
+            const float viewZ = glm::dot(cameraToFace, cameraForward);
+            if (viewZ <= 0.05f) {
+                continue;
+            }
+            const float viewX = glm::dot(cameraToFace, cameraRight);
+            const float viewY = glm::dot(cameraToFace, cameraUp);
+            const float ndcX = viewX / std::max(viewZ * tanHalfFov * aspectRatio, 0.001f);
+            const float ndcY = viewY / std::max(viewZ * tanHalfFov, 0.001f);
+            if (std::abs(ndcX) > 1.0f || std::abs(ndcY) > 1.0f) {
+                continue;
+            }
+
+            if ((candidateIndex++ % stride) != 0u) {
+                continue;
+            }
+
+            const int32_t pixelX = static_cast<int32_t>(
+                std::clamp((ndcX * 0.5f + 0.5f) * static_cast<float>(viewportWidth), 0.0f,
+                    static_cast<float>(viewportWidth - 1u)));
+            const int32_t pixelY = static_cast<int32_t>(
+                std::clamp((1.0f - (ndcY * 0.5f + 0.5f)) * static_cast<float>(viewportHeight), 0.0f,
+                    static_cast<float>(viewportHeight - 1u)));
+            const uint32_t cellX = static_cast<uint32_t>(std::max(pixelX, 0)) / 32u;
+            const uint32_t cellY = static_cast<uint32_t>(std::max(pixelY, 0)) / 32u;
+            const uint64_t cellKey =
+                (static_cast<uint64_t>(cellY) << 32u) | static_cast<uint64_t>(cellX);
+            if (!occupiedScreenCells.insert(cellKey).second) {
+                continue;
+            }
+
+            ExactSurfaceNonCoverageAuditSample sample;
+            sample.frame = frameIndex;
+            sample.region = "mid_underlay_exact_contract";
+            sample.pixelX = pixelX;
+            sample.pixelY = pixelY;
+            sample.midDistance = distance;
+            sample.midWorld = center;
+            outSamples.push_back(sample);
+            ++appended;
+        }
+    }
+
+    return appended;
+}
+
+static uint32_t AppendMidUnderlayExactContractAuditSamplesForPixels(
+    const Simulation::SparseClipmapTileCache& midClipmap,
+    const std::vector<MidUnderlayAuditPixel>& pixels,
+    std::vector<ExactSurfaceNonCoverageAuditSample>& outSamples,
+    uint32_t frameIndex,
+    const glm::vec3& cameraPos,
+    const glm::vec3& cameraForward,
+    const glm::vec3& cameraRight,
+    const glm::vec3& cameraUp,
+    float fovYRadians,
+    float aspectRatio,
+    uint32_t viewportWidth,
+    uint32_t viewportHeight,
+    float publicExactMaxDistance,
+    bool useXzSurfaceClip,
+    float midMinDistance,
+    float midMaxDistance,
+    uint32_t maxSamples)
+{
+    if (maxSamples == 0u ||
+        pixels.empty() ||
+        publicExactMaxDistance <= 0.0f ||
+        viewportWidth == 0u ||
+        viewportHeight == 0u ||
+        aspectRatio <= 0.0f) {
+        return 0u;
+    }
+
+    std::vector<Simulation::MidMeshGpuExtractDirtyTile> tiles;
+    midClipmap.CollectAllResidentMidMeshGpuExtractTiles(tiles);
+    if (tiles.empty()) {
+        return 0u;
+    }
+
+    const float tanHalfFov = std::tan(fovYRadians * 0.5f);
+    if (!std::isfinite(tanHalfFov) || tanHalfFov <= 0.0f) {
+        return 0u;
+    }
+
+    auto clipMetric = [&](const glm::vec3& world) -> float {
+        const glm::vec3 cameraToWorld = world - cameraPos;
+        return useXzSurfaceClip
+            ? glm::length(glm::vec2(cameraToWorld.x, cameraToWorld.z))
+            : glm::length(cameraToWorld);
+    };
+
+    uint32_t appended = 0u;
+    std::vector<Simulation::SparseSurfaceFace> faces;
+    for (const MidUnderlayAuditPixel& pixel : pixels) {
+        if (appended >= maxSamples) {
+            break;
+        }
+        if (pixel.pixelX < 0 || pixel.pixelY < 0 ||
+            static_cast<uint32_t>(pixel.pixelX) >= viewportWidth ||
+            static_cast<uint32_t>(pixel.pixelY) >= viewportHeight) {
+            continue;
+        }
+
+        const float ndcX =
+            ((static_cast<float>(pixel.pixelX) + 0.5f) / static_cast<float>(viewportWidth)) *
+                2.0f - 1.0f;
+        const float ndcY =
+            1.0f -
+            ((static_cast<float>(pixel.pixelY) + 0.5f) / static_cast<float>(viewportHeight)) *
+                2.0f;
+        glm::vec3 rayDir =
+            cameraForward +
+            cameraRight * (ndcX * tanHalfFov * aspectRatio) +
+            cameraUp * (ndcY * tanHalfFov);
+        const float rayLength = glm::length(rayDir);
+        if (!std::isfinite(rayLength) || rayLength <= 0.0001f) {
+            continue;
+        }
+        rayDir /= rayLength;
+
+        bool midFound = false;
+        float nearestMidT = std::numeric_limits<float>::max();
+        glm::vec3 nearestMidHit(0.0f);
+        for (const Simulation::MidMeshGpuExtractDirtyTile& tile : tiles) {
+            if (!midClipmap.GetMidMeshTileCacheFacesBySlot(tile.slot, faces)) {
+                continue;
+            }
+            for (const Simulation::SparseSurfaceFace& face : faces) {
+                const uint32_t extent = std::max(
+                    Simulation::SparseSurfacePayloadWidth(face.payload),
+                    Simulation::SparseSurfacePayloadHeight(face.payload));
+                if (extent < 4u) {
+                    continue;
+                }
+                const glm::vec3 center = SparseSurfaceFaceCenter(face);
+                const glm::vec3 cameraToFace = center - cameraPos;
+                const float distance = glm::length(cameraToFace);
+                if (!std::isfinite(distance) || distance <= 0.001f) {
+                    continue;
+                }
+                const uint32_t direction = Simulation::SparseSurfacePayloadDirection(face.payload);
+                const glm::vec3 normal = SparseSurfaceFaceNormal(direction);
+                const float frontFacing = glm::dot(normal, -cameraToFace / distance);
+                if (frontFacing < -0.0001f) {
+                    continue;
+                }
+
+                float t = 0.0f;
+                glm::vec3 hit(0.0f);
+                if (!RayIntersectsSparseSurfaceFace(cameraPos, rayDir, face, &t, &hit) ||
+                    t >= nearestMidT) {
+                    continue;
+                }
+                const float metric = clipMetric(hit);
+                if (metric > publicExactMaxDistance) {
+                    continue;
+                }
+                if (midMaxDistance > 0.0f && metric > midMaxDistance) {
+                    continue;
+                }
+                if (midMinDistance > 0.0f && metric < midMinDistance) {
+                    continue;
+                }
+                midFound = true;
+                nearestMidT = t;
+                nearestMidHit = hit;
+            }
+        }
+
+        if (!midFound) {
+            continue;
+        }
+
+        ExactSurfaceNonCoverageAuditSample sample;
+        sample.frame = frameIndex;
+        sample.region = "mid_underlay_exact_contract_pixel";
+        sample.pixelX = pixel.pixelX;
+        sample.pixelY = pixel.pixelY;
+        sample.midDistance = nearestMidT;
+        sample.midWorld = nearestMidHit;
+        outSamples.push_back(sample);
+        ++appended;
+    }
+
+    return appended;
+}
+
+struct ExactCoverageAuditStats {
+    uint32_t tilesTotal = 0;
+    uint32_t tilesReady = 0;
+    uint32_t tilesSkipped = 0;
+    uint32_t tilesCapped = 0;
+    uint32_t exactBricksTotal = 0;
+    uint32_t exactBricksReady = 0;
+    uint32_t notSurfaceKnown = 0;
+    uint32_t cpuNoFaces = 0;
+    uint32_t gpuNotPresent = 0;
+    uint32_t gpuPayloadMissing = 0;
+    uint32_t gpuRecordMissing = 0;
+    uint32_t gpuDrawMissing = 0;
+    uint32_t gpuRangeMissing = 0;
+    uint32_t gpuFaceCountMismatch = 0;
+    float nearestHoleDistance = std::numeric_limits<float>::max();
+    Simulation::BrickCoord nearestHoleTile{};
+    Simulation::BrickCoord nearestHoleExact{};
+};
+
+struct TerrainOwnershipState {
+    bool exactOwner = false;
+    uint64_t heldSinceFrame = 0;
+    uint64_t lastSeenFrame = 0;
+};
+
+struct ExactBrickOwnershipState {
+    bool exactOwner = false;
+    uint64_t heldSinceFrame = 0;
+    uint64_t dissolveStartFrame = 0;
+    uint64_t lastExactFrame = 0;
+    uint64_t lastSeenFrame = 0;
+};
+
+struct TerrainOwnershipResolveStats {
+    uint32_t tilesConsidered = 0;
+    uint32_t tilesReady = 0;
+    uint32_t tilesExactOwned = 0;
+    uint32_t tilesHeldMid = 0;
+    uint32_t tilesVisible = 0;
+    uint32_t tilesSafeCommit = 0;
+    uint32_t inViewMidToExactBlocked = 0;
+    uint32_t midToExactCommits = 0;
+    uint32_t exactToMidDemotes = 0;
+    uint32_t exactBricksBlocked = 0;
+    uint32_t exactBricksAllowed = 0;
+    uint32_t prunedStates = 0;
+};
+
+struct ExactBrickOwnershipResolveStats {
+    uint32_t bricksConsidered = 0;
+    uint32_t bricksReady = 0;
+    uint32_t exactOwned = 0;
+    uint32_t heldMid = 0;
+    uint32_t visible = 0;
+    uint32_t safe = 0;
+    uint32_t dissolving = 0;
+    uint32_t dissolveStarted = 0;
+    uint32_t dissolveCommits = 0;
+    uint32_t instantRecommits = 0;
+    uint32_t inViewExactBlocked = 0;
+    uint32_t midToExactCommits = 0;
+    uint32_t exactToMidDemotes = 0;
+    uint32_t blockedDraws = 0;
+    uint32_t prunedStates = 0;
+};
+
+enum class ExactCoverageBrickStatus : uint8_t {
+    Ready,
+    NotSurfaceKnown,
+    CpuNoFaces,
+    GpuNotPresent,
+    GpuPayloadMissing,
+    GpuRecordMissing,
+    GpuDrawMissing,
+    GpuRangeMissing,
+    GpuFaceCountMismatch
+};
+
+static bool CollectExactCoverageCoordsForMidTile(
+    const Simulation::MidMeshGpuExtractDirtyTile& tile,
+    std::unordered_set<Simulation::BrickCoord, Simulation::BrickCoordHash>& outExactCoords,
+    uint32_t maxExactBricksPerTile,
+    bool* outCapped = nullptr)
+{
+    outExactCoords.clear();
+    if (outCapped) {
+        *outCapped = false;
+    }
+    if (tile.faceCount == 0u || tile.sampleCount < 4u || tile.cellSize <= 0.0f) {
+        return false;
+    }
+
+    const uint32_t side = static_cast<uint32_t>(
+        std::round(std::sqrt(static_cast<float>(tile.sampleCount))));
+    if (side < 2u || side * side != tile.sampleCount) {
+        return false;
+    }
+
+    const uint32_t cellCount = side - 1u;
+    const double tileWorldSizeD =
+        static_cast<double>(std::max(tile.cellSize, 1.0f)) *
+        static_cast<double>(cellCount);
+    if (!std::isfinite(tileWorldSizeD) || tileWorldSizeD <= 0.0) {
+        return false;
+    }
+
+    const int64_t maxX64 =
+        static_cast<int64_t>(tile.originX) +
+        static_cast<int64_t>(std::ceil(tileWorldSizeD)) - 1;
+    const int64_t maxZ64 =
+        static_cast<int64_t>(tile.originZ) +
+        static_cast<int64_t>(std::ceil(tileWorldSizeD)) - 1;
+    const int32_t maxX = static_cast<int32_t>(std::clamp<int64_t>(
+        maxX64,
+        static_cast<int64_t>(std::numeric_limits<int32_t>::min()),
+        static_cast<int64_t>(std::numeric_limits<int32_t>::max())));
+    const int32_t maxZ = static_cast<int32_t>(std::clamp<int64_t>(
+        maxZ64,
+        static_cast<int64_t>(std::numeric_limits<int32_t>::min()),
+        static_cast<int64_t>(std::numeric_limits<int32_t>::max())));
+    const int32_t minY = std::min(tile.minY, tile.maxY);
+    const int32_t maxY = std::max(tile.minY, tile.maxY);
+
+    const Simulation::BrickCoord minCoord =
+        Simulation::BrickCoord::FromWorldVoxel(tile.originX, minY, tile.originZ);
+    const Simulation::BrickCoord maxCoord =
+        Simulation::BrickCoord::FromWorldVoxel(maxX, maxY, maxZ);
+    const uint32_t brickLimit =
+        maxExactBricksPerTile == 0u ? UINT32_MAX : maxExactBricksPerTile;
+    bool capped = false;
+    for (int32_t z = minCoord.z; z <= maxCoord.z && !capped; ++z) {
+        for (int32_t y = minCoord.y; y <= maxCoord.y && !capped; ++y) {
+            for (int32_t x = minCoord.x; x <= maxCoord.x; ++x) {
+                outExactCoords.insert(Simulation::BrickCoord{x, y, z});
+                if (outExactCoords.size() >= brickLimit) {
+                    capped = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (outCapped) {
+        *outCapped = capped;
+    }
+    return !outExactCoords.empty();
+}
+
+static float MidTileEdgeDistanceToCamera(
+    const Simulation::MidMeshGpuExtractDirtyTile& tile,
+    const glm::vec3& cameraPos,
+    bool useXzSurfaceClip)
+{
+    const uint32_t side = static_cast<uint32_t>(
+        std::round(std::sqrt(static_cast<float>(std::max(1u, tile.sampleCount)))));
+    const float tileWorldSize =
+        std::max(1.0f, tile.cellSize) * static_cast<float>(std::max(1u, side) - 1u);
+    const glm::vec3 center(
+        static_cast<float>(tile.originX) + tileWorldSize * 0.5f,
+        static_cast<float>(tile.minY + tile.maxY) * 0.5f,
+        static_cast<float>(tile.originZ) + tileWorldSize * 0.5f);
+    const glm::vec3 cameraToTile = center - cameraPos;
+    const float halfDiagonalXz = tileWorldSize * 0.70710678f;
+    return useXzSurfaceClip
+        ? std::max(0.0f, glm::length(glm::vec2(cameraToTile.x, cameraToTile.z)) - halfDiagonalXz)
+        : std::max(0.0f, glm::length(cameraToTile) - halfDiagonalXz);
+}
+
+static bool MidTileVisibleInCameraView(
+    const Simulation::MidMeshGpuExtractDirtyTile& tile,
+    const glm::vec3& cameraPos,
+    const glm::vec3& cameraForward,
+    const glm::vec3& cameraRight,
+    const glm::vec3& cameraUp,
+    float fovYRadians,
+    float aspectRatio,
+    float padding)
+{
+    if (tile.sampleCount < 4u || tile.cellSize <= 0.0f || aspectRatio <= 0.0f) {
+        return false;
+    }
+    const uint32_t side = static_cast<uint32_t>(
+        std::round(std::sqrt(static_cast<float>(tile.sampleCount))));
+    if (side < 2u || side * side != tile.sampleCount) {
+        return false;
+    }
+    const uint32_t cellCount = side - 1u;
+    const float tileWorldSize = std::max(1.0f, tile.cellSize) * static_cast<float>(cellCount);
+    const float centerX = static_cast<float>(tile.originX) + tileWorldSize * 0.5f;
+    const float centerZ = static_cast<float>(tile.originZ) + tileWorldSize * 0.5f;
+    const float radius = tileWorldSize * 0.70710678f + std::max(0.0f, padding);
+    const float verticalRadius =
+        radius + std::max(256.0f, std::abs(cameraPos.y - static_cast<float>(tile.maxY)) + 128.0f);
+    const float relX = centerX - cameraPos.x;
+    const float relY = (static_cast<float>(tile.minY + tile.maxY) * 0.5f) - cameraPos.y;
+    const float relZ = centerZ - cameraPos.z;
+    const float viewX = relX * cameraRight.x + relY * cameraRight.y + relZ * cameraRight.z;
+    const float viewY = relX * cameraUp.x + relY * cameraUp.y + relZ * cameraUp.z;
+    const float viewZ = relX * cameraForward.x + relY * cameraForward.y + relZ * cameraForward.z;
+    if (viewZ < -radius) {
+        return false;
+    }
+    const float tanHalfFov = std::tan(fovYRadians * 0.5f);
+    if (!std::isfinite(tanHalfFov) || tanHalfFov <= 0.0f) {
+        return false;
+    }
+    const float z = std::max(viewZ, 1.0f);
+    const float xLimit = z * tanHalfFov * std::max(0.1f, aspectRatio) + radius;
+    const float yLimit = z * tanHalfFov + verticalRadius;
+    return std::abs(viewX) <= xLimit && std::abs(viewY) <= yLimit;
+}
+
+static bool MidTileSwapSubpixel(
+    const Simulation::MidMeshGpuExtractDirtyTile& tile,
+    const glm::vec3& cameraPos,
+    uint32_t viewportHeight,
+    float fovYRadians,
+    float thresholdPixels)
+{
+    if (thresholdPixels <= 0.0f || viewportHeight == 0u || tile.cellSize <= 0.0f) {
+        return false;
+    }
+    const uint32_t side = static_cast<uint32_t>(
+        std::round(std::sqrt(static_cast<float>(std::max(1u, tile.sampleCount)))));
+    const float tileWorldSize =
+        std::max(1.0f, tile.cellSize) * static_cast<float>(std::max(1u, side) - 1u);
+    const glm::vec3 center(
+        static_cast<float>(tile.originX) + tileWorldSize * 0.5f,
+        static_cast<float>(tile.minY + tile.maxY) * 0.5f,
+        static_cast<float>(tile.originZ) + tileWorldSize * 0.5f);
+    const float distance = std::max(1.0f, glm::length(center - cameraPos));
+    const float tanHalfFov = std::tan(fovYRadians * 0.5f);
+    if (!std::isfinite(tanHalfFov) || tanHalfFov <= 0.0f) {
+        return false;
+    }
+    const float projectionScale =
+        static_cast<float>(viewportHeight) / (2.0f * tanHalfFov);
+    const float projectedCellPixels =
+        std::max(1.0f, tile.cellSize) * projectionScale / distance;
+    return projectedCellPixels <= thresholdPixels;
+}
+
+static glm::vec3 ExactBrickCenter(const Simulation::BrickCoord& coord)
+{
+    return glm::vec3(
+        static_cast<float>(coord.x * Simulation::SPARSE_BRICK_SIZE) +
+            static_cast<float>(Simulation::SPARSE_BRICK_SIZE) * 0.5f,
+        static_cast<float>(coord.y * Simulation::SPARSE_BRICK_SIZE) +
+            static_cast<float>(Simulation::SPARSE_BRICK_SIZE) * 0.5f,
+        static_cast<float>(coord.z * Simulation::SPARSE_BRICK_SIZE) +
+            static_cast<float>(Simulation::SPARSE_BRICK_SIZE) * 0.5f);
+}
+
+static float ExactBrickEdgeDistanceToCamera(
+    const Simulation::BrickCoord& coord,
+    const glm::vec3& cameraPos,
+    bool useXzSurfaceClip)
+{
+    const glm::vec3 center = ExactBrickCenter(coord);
+    const glm::vec3 cameraToBrick = center - cameraPos;
+    constexpr float kHalfDiagonalXz =
+        static_cast<float>(Simulation::SPARSE_BRICK_SIZE) * 0.70710678f;
+    constexpr float kHalfDiagonal3d =
+        static_cast<float>(Simulation::SPARSE_BRICK_SIZE) * 0.86602540f;
+    return useXzSurfaceClip
+        ? std::max(0.0f, glm::length(glm::vec2(cameraToBrick.x, cameraToBrick.z)) - kHalfDiagonalXz)
+        : std::max(0.0f, glm::length(cameraToBrick) - kHalfDiagonal3d);
+}
+
+static bool ExactBrickVisibleInCameraView(
+    const Simulation::BrickCoord& coord,
+    const glm::vec3& cameraPos,
+    const glm::vec3& cameraForward,
+    const glm::vec3& cameraRight,
+    const glm::vec3& cameraUp,
+    float fovYRadians,
+    float aspectRatio,
+    float padding)
+{
+    if (aspectRatio <= 0.0f) {
+        return false;
+    }
+    const glm::vec3 center = ExactBrickCenter(coord);
+    const glm::vec3 rel = center - cameraPos;
+    constexpr float kBrickRadius =
+        static_cast<float>(Simulation::SPARSE_BRICK_SIZE) * 0.86602540f;
+    const float radius = kBrickRadius + std::max(0.0f, padding);
+    const float viewX = glm::dot(rel, cameraRight);
+    const float viewY = glm::dot(rel, cameraUp);
+    const float viewZ = glm::dot(rel, cameraForward);
+    if (viewZ < -radius) {
+        return false;
+    }
+    const float tanHalfFov = std::tan(fovYRadians * 0.5f);
+    if (!std::isfinite(tanHalfFov) || tanHalfFov <= 0.0f) {
+        return false;
+    }
+    const float z = std::max(viewZ, 1.0f);
+    const float xLimit = z * tanHalfFov * std::max(0.1f, aspectRatio) + radius;
+    const float yLimit = z * tanHalfFov + radius;
+    return std::abs(viewX) <= xLimit && std::abs(viewY) <= yLimit;
+}
+
+static bool ExactBrickSwapSubpixel(
+    const Simulation::BrickCoord& coord,
+    const glm::vec3& cameraPos,
+    uint32_t viewportHeight,
+    float fovYRadians,
+    float thresholdPixels)
+{
+    if (thresholdPixels <= 0.0f || viewportHeight == 0u) {
+        return false;
+    }
+    const glm::vec3 center = ExactBrickCenter(coord);
+    const float distance = std::max(1.0f, glm::length(center - cameraPos));
+    const float tanHalfFov = std::tan(fovYRadians * 0.5f);
+    if (!std::isfinite(tanHalfFov) || tanHalfFov <= 0.0f) {
+        return false;
+    }
+    const float projectionScale =
+        static_cast<float>(viewportHeight) / (2.0f * tanHalfFov);
+    const float projectedBrickPixels =
+        static_cast<float>(Simulation::SPARSE_BRICK_SIZE) * projectionScale / distance;
+    return projectedBrickPixels <= thresholdPixels;
+}
+
+static ExactCoverageBrickStatus CheckExactCoverageBrickReady(
+    const Simulation::SparseSurfaceCache& surfaceCache,
+    const SparseSurfaceGpuResources& surfaceGpuResources,
+    const Simulation::BrickCoord& coord)
+{
+    if (!surfaceCache.IsSurfaceKnown(coord)) {
+        return ExactCoverageBrickStatus::NotSurfaceKnown;
+    }
+    const std::vector<Simulation::SparseSurfaceFace>* faces = surfaceCache.FindFaces(coord);
+    if (!faces || faces->empty()) {
+        return ExactCoverageBrickStatus::CpuNoFaces;
+    }
+
+    SparseSurfaceGpuBrickDebugInfo gpuInfo;
+    if (!surfaceGpuResources.TryGetBrickDebugInfo(coord, &gpuInfo)) {
+        return ExactCoverageBrickStatus::GpuNotPresent;
+    }
+    if (!gpuInfo.payloadResident || gpuInfo.payloadFaceCount == 0u) {
+        return ExactCoverageBrickStatus::GpuPayloadMissing;
+    }
+    if (!gpuInfo.surfaceRecordPresent || gpuInfo.surfaceRecordFaceCount == 0u) {
+        return ExactCoverageBrickStatus::GpuRecordMissing;
+    }
+    if (!gpuInfo.drawSlotPresent) {
+        return ExactCoverageBrickStatus::GpuDrawMissing;
+    }
+    if (!gpuInfo.rangePresent || gpuInfo.rangeFaceCount == 0u) {
+        return ExactCoverageBrickStatus::GpuRangeMissing;
+    }
+    if (gpuInfo.payloadFaceCount != faces->size() ||
+        gpuInfo.surfaceRecordFaceCount != faces->size() ||
+        gpuInfo.rangeFaceCount != faces->size()) {
+        return ExactCoverageBrickStatus::GpuFaceCountMismatch;
+    }
+    return ExactCoverageBrickStatus::Ready;
+}
+
+static void CountExactCoverageFailure(
+    ExactCoverageAuditStats& stats,
+    ExactCoverageBrickStatus status)
+{
+    switch (status) {
+    case ExactCoverageBrickStatus::Ready:
+        ++stats.exactBricksReady;
+        break;
+    case ExactCoverageBrickStatus::NotSurfaceKnown:
+        ++stats.notSurfaceKnown;
+        break;
+    case ExactCoverageBrickStatus::CpuNoFaces:
+        ++stats.cpuNoFaces;
+        break;
+    case ExactCoverageBrickStatus::GpuNotPresent:
+        ++stats.gpuNotPresent;
+        break;
+    case ExactCoverageBrickStatus::GpuPayloadMissing:
+        ++stats.gpuPayloadMissing;
+        break;
+    case ExactCoverageBrickStatus::GpuRecordMissing:
+        ++stats.gpuRecordMissing;
+        break;
+    case ExactCoverageBrickStatus::GpuDrawMissing:
+        ++stats.gpuDrawMissing;
+        break;
+    case ExactCoverageBrickStatus::GpuRangeMissing:
+        ++stats.gpuRangeMissing;
+        break;
+    case ExactCoverageBrickStatus::GpuFaceCountMismatch:
+        ++stats.gpuFaceCountMismatch;
+        break;
+    }
+}
+
+static void ResolveExactBrickOwnership(
+    const Simulation::SparseSurfaceCache& surfaceCache,
+    const SparseSurfaceGpuResources& surfaceGpuResources,
+    const glm::vec3& cameraPos,
+    const glm::vec3& cameraForward,
+    const glm::vec3& cameraRight,
+    const glm::vec3& cameraUp,
+    float fovYRadians,
+    float aspectRatio,
+    uint32_t viewportHeight,
+    float displayRadius,
+    bool useXzSurfaceClip,
+    float visibilityPadding,
+    float farSafeSwapDistance,
+    float subpixelThreshold,
+    uint32_t maxHoldFrames,
+    uint32_t ditherFrames,
+    uint32_t dissolveFrames,
+    uint32_t instantRecommitWindowFrames,
+    uint64_t frameIndex,
+    std::unordered_map<Simulation::BrickCoord, ExactBrickOwnershipState, Simulation::BrickCoordHash>& states,
+    std::unordered_set<Simulation::BrickCoord, Simulation::BrickCoordHash>& outExactBricksBlockedByMid,
+    std::unordered_map<Simulation::BrickCoord, float, Simulation::BrickCoordHash>& outExactBrickDrawFraction,
+    ExactBrickOwnershipResolveStats& outStats)
+{
+    outExactBricksBlockedByMid.clear();
+    outExactBrickDrawFraction.clear();
+    outStats = {};
+    if (displayRadius <= 0.0f || !surfaceGpuResources.IsInitialized()) {
+        return;
+    }
+
+    std::vector<Simulation::BrickCoord> drawableCoords;
+    surfaceGpuResources.CollectDrawableCoords(drawableCoords);
+    if (drawableCoords.empty()) {
+        return;
+    }
+    std::sort(drawableCoords.begin(), drawableCoords.end(), [&](const auto& a, const auto& b) {
+        return ExactBrickEdgeDistanceToCamera(a, cameraPos, useXzSurfaceClip) <
+            ExactBrickEdgeDistanceToCamera(b, cameraPos, useXzSurfaceClip);
+    });
+
+    std::unordered_set<Simulation::BrickCoord, Simulation::BrickCoordHash> liveCoords;
+    liveCoords.reserve(drawableCoords.size());
+    for (const Simulation::BrickCoord& coord : drawableCoords) {
+        const float brickDistance =
+            ExactBrickEdgeDistanceToCamera(coord, cameraPos, useXzSurfaceClip);
+        if (brickDistance > displayRadius) {
+            continue;
+        }
+        ++outStats.bricksConsidered;
+        liveCoords.insert(coord);
+
+        const bool exactReady =
+            CheckExactCoverageBrickReady(surfaceCache, surfaceGpuResources, coord) ==
+            ExactCoverageBrickStatus::Ready;
+        if (exactReady) {
+            ++outStats.bricksReady;
+        }
+
+        ExactBrickOwnershipState& state = states[coord];
+        state.lastSeenFrame = frameIndex;
+        const bool wasExact = state.exactOwner;
+        const bool visible = ExactBrickVisibleInCameraView(
+            coord,
+            cameraPos,
+            cameraForward,
+            cameraRight,
+            cameraUp,
+            fovYRadians,
+            aspectRatio,
+            visibilityPadding);
+        if (visible) {
+            ++outStats.visible;
+        }
+        const bool subpixel = ExactBrickSwapSubpixel(
+            coord,
+            cameraPos,
+            viewportHeight,
+            fovYRadians,
+            subpixelThreshold);
+        const bool farSafe =
+            farSafeSwapDistance > 0.0f && brickDistance >= farSafeSwapDistance;
+        // A brick that owned exact very recently (edit/dirty re-upload flap)
+        // re-commits instantly: showing coarse mid over a fresh edit is worse
+        // than the (already-seen-as-exact) swap.
+        const bool recentExactFlap =
+            instantRecommitWindowFrames > 0u &&
+            state.lastExactFrame != 0u &&
+            frameIndex >= state.lastExactFrame &&
+            (frameIndex - state.lastExactFrame) <=
+                static_cast<uint64_t>(instantRecommitWindowFrames);
+        // Imperceptible commits are safe immediately. There is NO timeout that
+        // instantly flips a visible brick: visible commits only ever happen
+        // through the gradual per-face dissolve below.
+        const bool safeCommit = !visible || subpixel || farSafe || recentExactFlap;
+        if (safeCommit) {
+            ++outStats.safe;
+        }
+
+        bool nextExact = wasExact;
+        float drawFraction = wasExact ? 1.0f : 0.0f;
+        if (wasExact) {
+            if (!exactReady) {
+                nextExact = false;
+                state.dissolveStartFrame = 0u;
+                ++outStats.exactToMidDemotes;
+            }
+        } else if (exactReady) {
+            if (safeCommit) {
+                nextExact = true;
+                ++outStats.midToExactCommits;
+                if (recentExactFlap && visible && !subpixel && !farSafe) {
+                    ++outStats.instantRecommits;
+                }
+            } else {
+                // Visible upgrade: stabilize, then dissolve in face-by-face.
+                if (state.heldSinceFrame == 0u) {
+                    state.heldSinceFrame = frameIndex;
+                }
+                if (state.dissolveStartFrame == 0u) {
+                    const uint32_t holdJitterFrames =
+                        ditherFrames == 0u
+                            ? 0u
+                            : (Simulation::HashBrickCoord32(coord) % (ditherFrames + 1u));
+                    const uint64_t holdLimitFrames =
+                        static_cast<uint64_t>(maxHoldFrames) +
+                        static_cast<uint64_t>(holdJitterFrames);
+                    if (maxHoldFrames > 0u &&
+                        frameIndex >= state.heldSinceFrame &&
+                        (frameIndex - state.heldSinceFrame) >= holdLimitFrames) {
+                        state.dissolveStartFrame = frameIndex;
+                        ++outStats.dissolveStarted;
+                    } else {
+                        ++outStats.inViewExactBlocked;
+                    }
+                }
+                if (state.dissolveStartFrame != 0u) {
+                    const uint64_t dissolveElapsed =
+                        frameIndex - state.dissolveStartFrame;
+                    if (dissolveFrames == 0u ||
+                        dissolveElapsed >= static_cast<uint64_t>(dissolveFrames)) {
+                        nextExact = true;
+                        ++outStats.midToExactCommits;
+                        ++outStats.dissolveCommits;
+                    } else {
+                        drawFraction =
+                            static_cast<float>(dissolveElapsed + 1u) /
+                            static_cast<float>(dissolveFrames + 1u);
+                        ++outStats.dissolving;
+                    }
+                }
+            }
+        }
+        if (!exactReady || nextExact) {
+            state.heldSinceFrame = 0u;
+        }
+        if (nextExact) {
+            state.dissolveStartFrame = 0u;
+            state.lastExactFrame = frameIndex;
+            drawFraction = 1.0f;
+        }
+        state.exactOwner = nextExact;
+
+        if (nextExact) {
+            ++outStats.exactOwned;
+        } else {
+            ++outStats.heldMid;
+            if (drawFraction > 0.0f) {
+                outExactBrickDrawFraction.emplace(coord, drawFraction);
+            } else {
+                outExactBricksBlockedByMid.insert(coord);
+            }
+        }
+    }
+    outStats.blockedDraws = static_cast<uint32_t>(std::min<size_t>(
+        outExactBricksBlockedByMid.size(),
+        static_cast<size_t>(std::numeric_limits<uint32_t>::max())));
+
+    for (auto it = states.begin(); it != states.end();) {
+        if (liveCoords.find(it->first) == liveCoords.end() &&
+            frameIndex > it->second.lastSeenFrame + 120u) {
+            it = states.erase(it);
+            ++outStats.prunedStates;
+        } else {
+            ++it;
+        }
+    }
+}
+
+static void ResolveTerrainOwnershipForMidTiles(
+    const Simulation::SparseClipmapTileCache& midClipmap,
+    const Simulation::SparseSurfaceCache& surfaceCache,
+    const SparseSurfaceGpuResources& surfaceGpuResources,
+    const glm::vec3& cameraPos,
+    const glm::vec3& cameraForward,
+    const glm::vec3& cameraRight,
+    const glm::vec3& cameraUp,
+    float fovYRadians,
+    float aspectRatio,
+    uint32_t viewportHeight,
+    float displayRadius,
+    bool useXzSurfaceClip,
+    float visibilityPadding,
+    float farSafeSwapDistance,
+    float subpixelThreshold,
+    uint32_t maxHoldFrames,
+    uint64_t frameIndex,
+    uint32_t maxTiles,
+    uint32_t maxExactBricksPerTile,
+    std::unordered_map<Simulation::BrickCoord, TerrainOwnershipState, Simulation::BrickCoordHash>& states,
+    std::unordered_set<Simulation::BrickCoord, Simulation::BrickCoordHash>& outMidTilesOwnedByExact,
+    std::unordered_set<Simulation::BrickCoord, Simulation::BrickCoordHash>& outExactBricksBlockedByMid,
+    TerrainOwnershipResolveStats& outStats)
+{
+    outMidTilesOwnedByExact.clear();
+    outExactBricksBlockedByMid.clear();
+    outStats = {};
+    if (displayRadius <= 0.0f || !surfaceGpuResources.IsInitialized()) {
+        return;
+    }
+
+    std::vector<Simulation::MidMeshGpuExtractDirtyTile> tiles;
+    midClipmap.CollectAllResidentMidMeshGpuExtractTiles(tiles);
+    if (tiles.empty()) {
+        return;
+    }
+
+    std::sort(tiles.begin(), tiles.end(), [&](const auto& a, const auto& b) {
+        return MidTileEdgeDistanceToCamera(a, cameraPos, useXzSurfaceClip) <
+            MidTileEdgeDistanceToCamera(b, cameraPos, useXzSurfaceClip);
+    });
+
+    const uint32_t tileLimit = maxTiles == 0u ? UINT32_MAX : maxTiles;
+    std::unordered_set<Simulation::BrickCoord, Simulation::BrickCoordHash> liveTiles;
+    liveTiles.reserve(std::min<size_t>(tiles.size(), tileLimit));
+    std::unordered_set<Simulation::BrickCoord, Simulation::BrickCoordHash> exactCoords;
+
+    for (const Simulation::MidMeshGpuExtractDirtyTile& tile : tiles) {
+        if (outStats.tilesConsidered >= tileLimit) {
+            break;
+        }
+        const float tileDistance =
+            MidTileEdgeDistanceToCamera(tile, cameraPos, useXzSurfaceClip);
+        if (tileDistance > displayRadius) {
+            continue;
+        }
+        bool capped = false;
+        if (!CollectExactCoverageCoordsForMidTile(
+                tile,
+                exactCoords,
+                maxExactBricksPerTile,
+                &capped)) {
+            continue;
+        }
+        ++outStats.tilesConsidered;
+        liveTiles.insert(tile.coord);
+
+        bool exactReady = !capped;
+        for (const Simulation::BrickCoord& coord : exactCoords) {
+            if (CheckExactCoverageBrickReady(surfaceCache, surfaceGpuResources, coord) !=
+                ExactCoverageBrickStatus::Ready) {
+                exactReady = false;
+                break;
+            }
+        }
+        if (exactReady) {
+            ++outStats.tilesReady;
+        }
+
+        TerrainOwnershipState& state = states[tile.coord];
+        state.lastSeenFrame = frameIndex;
+        const bool wasExact = state.exactOwner;
+        const bool visible = MidTileVisibleInCameraView(
+            tile,
+            cameraPos,
+            cameraForward,
+            cameraRight,
+            cameraUp,
+            fovYRadians,
+            aspectRatio,
+            visibilityPadding);
+        if (visible) {
+            ++outStats.tilesVisible;
+        }
+
+        const bool subpixel = MidTileSwapSubpixel(
+            tile,
+            cameraPos,
+            viewportHeight,
+            fovYRadians,
+            subpixelThreshold);
+        const bool farSafe =
+            farSafeSwapDistance > 0.0f && tileDistance >= farSafeSwapDistance;
+        const bool timedOut =
+            maxHoldFrames > 0u &&
+            state.heldSinceFrame != 0u &&
+            frameIndex >= state.heldSinceFrame &&
+            (frameIndex - state.heldSinceFrame) >= maxHoldFrames;
+        const bool safeCommit = !visible || subpixel || farSafe || timedOut;
+        if (safeCommit) {
+            ++outStats.tilesSafeCommit;
+        }
+
+        bool nextExact = wasExact;
+        if (wasExact) {
+            if (!exactReady) {
+                nextExact = false;
+                ++outStats.exactToMidDemotes;
+            }
+        } else if (exactReady) {
+            nextExact = safeCommit;
+            if (nextExact) {
+                ++outStats.midToExactCommits;
+            } else {
+                ++outStats.inViewMidToExactBlocked;
+                if (state.heldSinceFrame == 0u) {
+                    state.heldSinceFrame = frameIndex;
+                }
+            }
+        }
+        if (!exactReady || nextExact) {
+            state.heldSinceFrame = 0u;
+        }
+        state.exactOwner = nextExact;
+
+        if (nextExact) {
+            outMidTilesOwnedByExact.insert(tile.coord);
+            outStats.exactBricksAllowed += static_cast<uint32_t>(
+                std::min<size_t>(exactCoords.size(), std::numeric_limits<uint32_t>::max()));
+            ++outStats.tilesExactOwned;
+        } else {
+            for (const Simulation::BrickCoord& coord : exactCoords) {
+                outExactBricksBlockedByMid.insert(coord);
+            }
+            ++outStats.tilesHeldMid;
+        }
+    }
+
+    outStats.exactBricksBlocked = static_cast<uint32_t>(
+        std::min<size_t>(
+            outExactBricksBlockedByMid.size(),
+            static_cast<size_t>(std::numeric_limits<uint32_t>::max())));
+
+    for (auto it = states.begin(); it != states.end();) {
+        if (liveTiles.find(it->first) == liveTiles.end() &&
+            frameIndex > it->second.lastSeenFrame + 120u) {
+            it = states.erase(it);
+            ++outStats.prunedStates;
+        } else {
+            ++it;
+        }
+    }
+}
+
+static ExactCoverageAuditStats AuditExactCoverageForMidTiles(
+    const Simulation::SparseClipmapTileCache& midClipmap,
+    const Simulation::SparseSurfaceCache& surfaceCache,
+    const SparseSurfaceGpuResources& surfaceGpuResources,
+    const glm::vec3& cameraPos,
+    float advertisedExactRadius,
+    float actualRenderExactRadius,
+    bool useXzSurfaceClip,
+    uint32_t maxTiles,
+    uint32_t maxExactBricksPerTile)
+{
+    ExactCoverageAuditStats stats;
+    const float auditRadius = std::max(advertisedExactRadius, actualRenderExactRadius);
+    if (auditRadius <= 0.0f || !surfaceGpuResources.IsInitialized()) {
+        return stats;
+    }
+
+    std::vector<Simulation::MidMeshGpuExtractDirtyTile> tiles;
+    midClipmap.CollectAllResidentMidMeshGpuExtractTiles(tiles);
+    if (tiles.empty()) {
+        return stats;
+    }
+
+    std::sort(tiles.begin(), tiles.end(), [&](const auto& a, const auto& b) {
+        const uint32_t aSide =
+            static_cast<uint32_t>(std::round(std::sqrt(static_cast<float>(std::max(1u, a.sampleCount)))));
+        const uint32_t bSide =
+            static_cast<uint32_t>(std::round(std::sqrt(static_cast<float>(std::max(1u, b.sampleCount)))));
+        const float aWorldSize = std::max(1.0f, a.cellSize) * static_cast<float>(std::max(1u, aSide) - 1u);
+        const float bWorldSize = std::max(1.0f, b.cellSize) * static_cast<float>(std::max(1u, bSide) - 1u);
+        const glm::vec3 aCenter(
+            static_cast<float>(a.originX) + aWorldSize * 0.5f,
+            static_cast<float>(a.minY + a.maxY) * 0.5f,
+            static_cast<float>(a.originZ) + aWorldSize * 0.5f);
+        const glm::vec3 bCenter(
+            static_cast<float>(b.originX) + bWorldSize * 0.5f,
+            static_cast<float>(b.minY + b.maxY) * 0.5f,
+            static_cast<float>(b.originZ) + bWorldSize * 0.5f);
+        const float aDx = aCenter.x - cameraPos.x;
+        const float aDz = aCenter.z - cameraPos.z;
+        const float bDx = bCenter.x - cameraPos.x;
+        const float bDz = bCenter.z - cameraPos.z;
+        return (aDx * aDx + aDz * aDz) < (bDx * bDx + bDz * bDz);
+    });
+
+    const uint32_t tileLimit = maxTiles == 0u ? UINT32_MAX : maxTiles;
+    const uint32_t brickLimitPerTile =
+        maxExactBricksPerTile == 0u ? UINT32_MAX : maxExactBricksPerTile;
+    std::unordered_set<Simulation::BrickCoord, Simulation::BrickCoordHash> exactCoords;
+
+    for (const Simulation::MidMeshGpuExtractDirtyTile& tile : tiles) {
+        if (stats.tilesTotal >= tileLimit) {
+            break;
+        }
+        if (tile.faceCount == 0u || tile.sampleCount < 4u || tile.cellSize <= 0.0f) {
+            ++stats.tilesSkipped;
+            continue;
+        }
+
+        const uint32_t side = static_cast<uint32_t>(
+            std::round(std::sqrt(static_cast<float>(tile.sampleCount))));
+        if (side < 2u || side * side != tile.sampleCount) {
+            ++stats.tilesSkipped;
+            continue;
+        }
+
+        const uint32_t cellCount = side - 1u;
+        const double tileWorldSizeD =
+            static_cast<double>(std::max(tile.cellSize, 1.0f)) *
+            static_cast<double>(cellCount);
+        if (!std::isfinite(tileWorldSizeD) || tileWorldSizeD <= 0.0) {
+            ++stats.tilesSkipped;
+            continue;
+        }
+        const float tileWorldSize = static_cast<float>(tileWorldSizeD);
+        const glm::vec3 center(
+            static_cast<float>(tile.originX) + tileWorldSize * 0.5f,
+            static_cast<float>(tile.minY + tile.maxY) * 0.5f,
+            static_cast<float>(tile.originZ) + tileWorldSize * 0.5f);
+        const glm::vec3 cameraToTile = center - cameraPos;
+        const float halfDiagonalXz = tileWorldSize * 0.70710678f;
+        const float tileDistance = useXzSurfaceClip
+            ? std::max(0.0f, glm::length(glm::vec2(cameraToTile.x, cameraToTile.z)) - halfDiagonalXz)
+            : std::max(0.0f, glm::length(cameraToTile) - halfDiagonalXz);
+        if (tileDistance > auditRadius) {
+            continue;
+        }
+
+        const int64_t maxX64 =
+            static_cast<int64_t>(tile.originX) +
+            static_cast<int64_t>(std::ceil(tileWorldSizeD)) - 1;
+        const int64_t maxZ64 =
+            static_cast<int64_t>(tile.originZ) +
+            static_cast<int64_t>(std::ceil(tileWorldSizeD)) - 1;
+        const int32_t minX = tile.originX;
+        const int32_t minZ = tile.originZ;
+        const int32_t maxX = static_cast<int32_t>(std::clamp<int64_t>(
+            maxX64,
+            static_cast<int64_t>(std::numeric_limits<int32_t>::min()),
+            static_cast<int64_t>(std::numeric_limits<int32_t>::max())));
+        const int32_t maxZ = static_cast<int32_t>(std::clamp<int64_t>(
+            maxZ64,
+            static_cast<int64_t>(std::numeric_limits<int32_t>::min()),
+            static_cast<int64_t>(std::numeric_limits<int32_t>::max())));
+        const int32_t minY = std::min(tile.minY, tile.maxY);
+        const int32_t maxY = std::max(tile.minY, tile.maxY);
+
+        const Simulation::BrickCoord minCoord =
+            Simulation::BrickCoord::FromWorldVoxel(minX, minY, minZ);
+        const Simulation::BrickCoord maxCoord =
+            Simulation::BrickCoord::FromWorldVoxel(maxX, maxY, maxZ);
+
+        exactCoords.clear();
+        bool capped = false;
+        for (int32_t z = minCoord.z; z <= maxCoord.z && !capped; ++z) {
+            for (int32_t y = minCoord.y; y <= maxCoord.y && !capped; ++y) {
+                for (int32_t x = minCoord.x; x <= maxCoord.x; ++x) {
+                    exactCoords.insert(Simulation::BrickCoord{x, y, z});
+                    if (exactCoords.size() >= brickLimitPerTile) {
+                        capped = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (exactCoords.empty()) {
+            ++stats.tilesSkipped;
+            continue;
+        }
+
+        ++stats.tilesTotal;
+        if (capped) {
+            ++stats.tilesCapped;
+        }
+        bool tileReady = !capped;
+        Simulation::BrickCoord firstFail{};
+        for (const Simulation::BrickCoord& coord : exactCoords) {
+            ++stats.exactBricksTotal;
+            const ExactCoverageBrickStatus status =
+                CheckExactCoverageBrickReady(surfaceCache, surfaceGpuResources, coord);
+            CountExactCoverageFailure(stats, status);
+            if (status != ExactCoverageBrickStatus::Ready && tileReady) {
+                tileReady = false;
+                firstFail = coord;
+            }
+        }
+
+        if (tileReady) {
+            ++stats.tilesReady;
+        } else if (tileDistance < stats.nearestHoleDistance) {
+            stats.nearestHoleDistance = tileDistance;
+            stats.nearestHoleTile = tile.coord;
+            stats.nearestHoleExact = firstFail;
+        }
+    }
+
+    return stats;
 }
 
 static bool ReadGpuTiming(
@@ -782,6 +2022,9 @@ int RunSandbox(int argc, char* argv[]) {
     const char* runtimeLogPathEnv = std::getenv("VENPOD_LOG_FILE");
     const bool enableRuntimeLog = enableDiagnostics || runtimeLogPathEnv != nullptr;
     const bool enableD3DDebug = std::getenv("VENPOD_D3D_DEBUG") != nullptr;
+    const bool enableD3DGpuValidation =
+        enableD3DDebug &&
+        ReadUIntEnv("VENPOD_D3D_GPU_VALIDATION", 1u) != 0u;
     const bool allowInternalTestModes = std::getenv("VENPOD_ENABLE_TEST_MODES") != nullptr;
     const bool enableBoundaryTest =
         allowInternalTestModes && std::getenv("VENPOD_BOUNDARY_TEST") != nullptr;
@@ -870,9 +2113,58 @@ int RunSandbox(int argc, char* argv[]) {
     const bool enableSparseEditUiSmoke =
         sparseBackendRequested && ReadUIntEnv("VENPOD_SPARSE_EDIT_UI_SMOKE", 0u) != 0u;
     const char* sparseEditUiSmokePathEnv = std::getenv("VENPOD_SPARSE_EDIT_UI_SMOKE_PATH");
+    const uint32_t debugMidMeshWavePixelMode =
+        std::clamp(ReadUIntEnv("VENPOD_DEBUG_MIDMESH_WAVE_PIXELS", 0u), 0u, 2u);
+    const bool debugSurfaceUploadPixels =
+        ReadUIntEnv("VENPOD_DEBUG_SURFACE_UPLOAD_PIXELS", 0u) != 0u;
+    const bool debugSurfaceHandoffPixels =
+        ReadUIntEnv("VENPOD_DEBUG_SURFACE_HANDOFF_PIXELS", 0u) != 0u;
     uint32_t sparseRaymarchDebugMode = enableSparseRaymarch
         ? ReadUIntEnv("VENPOD_SPARSE_DEBUG_MODE", 0u)
         : 0u;
+    if (debugSurfaceUploadPixels && sparseRaymarchDebugMode == 0u) {
+        sparseRaymarchDebugMode = 76u;
+    }
+    if (debugSurfaceHandoffPixels && sparseRaymarchDebugMode == 0u) {
+        sparseRaymarchDebugMode = 77u;
+    }
+    constexpr uint32_t kDebugSurfaceHandoffOverlayModeCount = 9u;
+    uint32_t debugSurfaceHandoffOverlayMode = debugSurfaceHandoffPixels
+        ? std::clamp(
+            ReadUIntEnv("VENPOD_DEBUG_SURFACE_HANDOFF_OVERLAY_MODE", 1u),
+            0u,
+            kDebugSurfaceHandoffOverlayModeCount - 1u)
+        : 0u;
+    const auto debugSurfaceHandoffOverlayLabel = [](uint32_t mode) -> const char* {
+        switch (mode) {
+            case 0u: return "off";
+            case 1u: return "dirty mid raster";
+            case 2u: return "all mid raster";
+            case 3u: return "exact raster";
+            case 4u: return "raster pass owner";
+            case 5u: return "raymarch/background owner";
+            case 6u: return "raymarch LOD ring";
+            case 7u: return "raster face size";
+            case 8u: return "recent exact publish";
+            default: return "unknown";
+        }
+    };
+    const auto debugSurfaceHandoffOverlayDebugMode = [](uint32_t mode) -> uint32_t {
+        switch (mode) {
+            case 1u: return 78u;
+            case 2u: return 79u;
+            case 3u: return 80u;
+            case 4u: return 81u;
+            case 5u: return 58u;
+            case 6u: return 59u;
+            case 7u: return 82u;
+            case 8u: return 76u;
+            default: return 0u;
+        }
+    };
+    if (debugMidMeshWavePixelMode != 0u && sparseRaymarchDebugMode == 0u) {
+        sparseRaymarchDebugMode = 75u;
+    }
     if (enableSparseOnlyRaymarch &&
         !enableSparseSurfaceAuthoritative &&
         !enableUnsafeSparseFullRaymarch &&
@@ -917,10 +2209,15 @@ int RunSandbox(int argc, char* argv[]) {
             spdlog::thread_pool(),
             spdlog::async_overflow_policy::block);
         spdlog::set_default_logger(fileLogger);
-        // Only flush warnings/errors eagerly; with the async logger this flush
-        // runs on the background worker, never the frame thread. Info lines are
-        // flushed on clean exit (which the bench relies on).
-        spdlog::flush_on(spdlog::level::warn);
+        // Evidence liveness runs need the last completed stage to survive a
+        // forced process-tree termination. The async worker performs the flush,
+        // so this does not turn file I/O into a frame-thread operation.
+        const bool flushRuntimeInfo =
+            ReadUIntEnv("VENPOD_RUNTIME_LOG_FLUSH_INFO", 0u) != 0u;
+        spdlog::flush_on(
+            flushRuntimeInfo
+                ? spdlog::level::info
+                : spdlog::level::warn);
         spdlog::info("  Log path: {}", logPath.string());
     }
 
@@ -1009,7 +2306,7 @@ int RunSandbox(int argc, char* argv[]) {
     auto device = std::make_unique<DX12Device>();
     DeviceConfig deviceConfig;
     deviceConfig.enableDebugLayer = enableD3DDebug;
-    deviceConfig.enableGPUValidation = enableD3DDebug;
+    deviceConfig.enableGPUValidation = enableD3DGpuValidation;
 
     auto deviceResult = device->Initialize(deviceConfig);
     if (deviceResult.IsErr()) {
@@ -1078,12 +2375,11 @@ int RunSandbox(int argc, char* argv[]) {
         ReadUIntEnv("VENPOD_RAYMARCH_BACKGROUND_PASS_COMPOSITE_DEBUG", 0u) != 0u;
     const bool backgroundPassCompositeForceColor =
         ReadUIntEnv("VENPOD_RAYMARCH_BACKGROUND_PASS_COMPOSITE_FORCE_COLOR", 0u) != 0u;
-    // The 0.5-scale mid-only overlay pass is REDUNDANT when the mesh-mid raster owns the
-    // band (mesh writes ownership stencil; the mid composite's EQUAL-0 test skips those
-    // pixels, so the overlay can neither show nor improve them). Default: off when the
-    // mesh-mid is on (its default), on otherwise (legacy raymarch-mid path). Explicit
-    // VENPOD_RAYMARCH_MID_PASS_ENABLE always wins. (Mirrors enableSparseMidMesh's gating,
-    // which is computed later; the env reads are identical.)
+    const bool backgroundPassForegroundMask =
+        ReadUIntEnv("VENPOD_RAYMARCH_BACKGROUND_PASS_FOREGROUND_MASK", 0u) != 0u;
+    // The 0.5-scale mid-only overlay pass is redundant when the mesh-mid raster
+    // owns the band. Default: off when the mesh-mid is on, on otherwise. Explicit
+    // VENPOD_RAYMARCH_MID_PASS_ENABLE always wins.
     const bool sparseMidMeshDefaultOnForMidPass =
         sparseBackendRequested &&
         ReadUIntEnv("VENPOD_SPARSE_SURFACE_RASTER", 1u) != 0u &&
@@ -1099,6 +2395,186 @@ int RunSandbox(int argc, char* argv[]) {
     // backgroundPixels identical within run-to-run noise) and visibleMissing=0. Set =0 to disable.
     const bool sparseSurfaceDepthPrepass =
         ReadUIntEnv("VENPOD_SPARSE_SURFACE_DEPTH_PREPASS", 1u) != 0u;
+    const bool debugMidUnderlayDepthContract =
+        ReadUIntEnv("VENPOD_DEBUG_MID_UNDERLAY_DEPTH_CONTRACT", 0u) != 0u;
+    const bool debugMidMeshNearestOracle =
+        ReadUIntEnv("VENPOD_DEBUG_MIDMESH_NEAREST_ORACLE", 0u) != 0u;
+    const bool debugMidMeshNearestOracleFaultDepthOffset =
+        ReadUIntEnv("VENPOD_DEBUG_MIDMESH_ORACLE_FAULT_DEPTH_OFFSET", 0u) != 0u;
+    const uint32_t debugMidMeshNearestOracleDropReadbackFrame =
+        ReadUIntEnv("VENPOD_DEBUG_MIDMESH_ORACLE_DROP_READBACK_FRAME", UINT32_MAX);
+    const char* debugMidMeshNearestOracleRawDirEnv =
+        std::getenv("VENPOD_DEBUG_MIDMESH_ORACLE_RAW_DIR");
+    const std::filesystem::path debugMidMeshNearestOracleRawDir =
+        debugMidMeshNearestOracleRawDirEnv &&
+            debugMidMeshNearestOracleRawDirEnv[0] != '\0'
+        ? std::filesystem::path(debugMidMeshNearestOracleRawDirEnv)
+        : std::filesystem::path();
+    const uint32_t debugMidMeshNearestOracleRawStartFrame =
+        ReadUIntEnv("VENPOD_DEBUG_MIDMESH_ORACLE_RAW_START_FRAME", 0u);
+    const uint32_t debugMidMeshNearestOracleRawIntervalFrames =
+        std::max(
+            1u,
+            ReadUIntEnv("VENPOD_DEBUG_MIDMESH_ORACLE_RAW_INTERVAL_FRAMES", 1u));
+    const uint32_t debugMidMeshNearestOracleRawCount =
+        ReadUIntEnv("VENPOD_DEBUG_MIDMESH_ORACLE_RAW_COUNT", 0u);
+    const bool debugMidMeshTopology =
+        ReadUIntEnv("VENPOD_DEBUG_MIDMESH_TOPOLOGY", 0u) != 0u;
+    const char* debugMidMeshTopologyRawDirEnv =
+        std::getenv("VENPOD_DEBUG_MIDMESH_TOPOLOGY_RAW_DIR");
+    const std::filesystem::path debugMidMeshTopologyRawDir =
+        debugMidMeshTopologyRawDirEnv &&
+            debugMidMeshTopologyRawDirEnv[0] != '\0'
+        ? std::filesystem::path(debugMidMeshTopologyRawDirEnv)
+        : std::filesystem::path();
+    const uint32_t debugMidMeshTopologyRawStartFrame =
+        ReadUIntEnv(
+            "VENPOD_DEBUG_MIDMESH_TOPOLOGY_RAW_START_FRAME",
+            0u);
+    const uint32_t debugMidMeshTopologyRawIntervalFrames =
+        std::max(
+            1u,
+            ReadUIntEnv(
+                "VENPOD_DEBUG_MIDMESH_TOPOLOGY_RAW_INTERVAL_FRAMES",
+                1u));
+    const uint32_t debugMidMeshTopologyRawCount =
+        ReadUIntEnv(
+            "VENPOD_DEBUG_MIDMESH_TOPOLOGY_RAW_COUNT",
+            0u);
+    const uint32_t debugMidMeshTopologyDropReadbackFrame =
+        ReadUIntEnv(
+            "VENPOD_DEBUG_MIDMESH_TOPOLOGY_DROP_READBACK_FRAME",
+            UINT32_MAX);
+    const bool debugTerrainEvidence =
+        ReadUIntEnv("VENPOD_DEBUG_TERRAIN_EVIDENCE", 0u) != 0u;
+    const bool debugTerrainEvidenceFaultOwnerZero =
+        ReadUIntEnv(
+            "VENPOD_DEBUG_TERRAIN_EVIDENCE_FAULT_OWNER_ZERO",
+            0u) != 0u;
+    const bool debugTerrainEvidenceFaultOverlapDepth =
+        ReadUIntEnv(
+            "VENPOD_DEBUG_TERRAIN_EVIDENCE_FAULT_OVERLAP_DEPTH",
+            0u) != 0u;
+    const bool debugTerrainEvidenceFaultBackgroundDepth =
+        ReadUIntEnv(
+            "VENPOD_DEBUG_TERRAIN_EVIDENCE_FAULT_BACKGROUND_DEPTH",
+            0u) != 0u;
+    const bool debugTerrainEvidenceFaultObserverMutation =
+        ReadUIntEnv(
+            "VENPOD_DEBUG_TERRAIN_EVIDENCE_FAULT_OBSERVER_MUTATION",
+            0u) != 0u;
+    const uint32_t debugTerrainEvidenceDropReadbackFrame =
+        ReadUIntEnv(
+            "VENPOD_DEBUG_TERRAIN_EVIDENCE_DROP_READBACK_FRAME",
+            UINT32_MAX);
+    const char* debugTerrainEvidenceRawDirEnv =
+        std::getenv("VENPOD_DEBUG_TERRAIN_EVIDENCE_RAW_DIR");
+    const std::filesystem::path debugTerrainEvidenceRawDir =
+        debugTerrainEvidenceRawDirEnv &&
+            debugTerrainEvidenceRawDirEnv[0] != '\0'
+        ? std::filesystem::path(debugTerrainEvidenceRawDirEnv)
+        : std::filesystem::path();
+    const uint32_t debugTerrainEvidenceRawStartFrame =
+        ReadUIntEnv(
+            "VENPOD_DEBUG_TERRAIN_EVIDENCE_RAW_START_FRAME",
+            0u);
+    const uint32_t debugTerrainEvidenceRawIntervalFrames =
+        std::max(
+            1u,
+            ReadUIntEnv(
+                "VENPOD_DEBUG_TERRAIN_EVIDENCE_RAW_INTERVAL_FRAMES",
+                1u));
+    const uint32_t debugTerrainEvidenceRawCount =
+        ReadUIntEnv(
+            "VENPOD_DEBUG_TERRAIN_EVIDENCE_RAW_COUNT",
+            0u);
+    const bool debugRaymarchBackgroundCandidate =
+        ReadUIntEnv(
+            "VENPOD_DEBUG_RAYMARCH_BACKGROUND_CANDIDATE",
+            0u) != 0u;
+    const bool debugRaymarchBackgroundEquivalence =
+        ReadUIntEnv(
+            "VENPOD_DEBUG_RAYMARCH_BACKGROUND_EQUIVALENCE",
+            0u) != 0u;
+    const bool debugRaymarchBackgroundEquivalenceFaultColor =
+        ReadUIntEnv(
+            "VENPOD_DEBUG_RAYMARCH_BACKGROUND_EQUIVALENCE_FAULT_COLOR",
+            0u) != 0u;
+    const uint32_t debugRaymarchPreCompositeFaultMode =
+        ReadUIntEnv(
+            "VENPOD_DEBUG_RAYMARCH_PRECOMPOSITE_FAULT_MODE",
+            0u);
+    const uint32_t debugRaymarchPreCompositeFaultFrame =
+        ReadUIntEnv(
+            "VENPOD_DEBUG_RAYMARCH_PRECOMPOSITE_FAULT_FRAME",
+            UINT32_MAX);
+    const uint32_t debugRaymarchPreCompositeFaultX =
+        ReadUIntEnv(
+            "VENPOD_DEBUG_RAYMARCH_PRECOMPOSITE_FAULT_X",
+            0u);
+    const uint32_t debugRaymarchPreCompositeFaultY =
+        ReadUIntEnv(
+            "VENPOD_DEBUG_RAYMARCH_PRECOMPOSITE_FAULT_Y",
+            0u);
+    const bool debugRaymarchFinalEquivalenceFaultColor =
+        ReadUIntEnv(
+            "VENPOD_DEBUG_RAYMARCH_FINAL_EQUIVALENCE_FAULT_COLOR",
+            0u) != 0u;
+    const bool debugRaymarchFinalEquivalenceFaultDepth =
+        ReadUIntEnv(
+            "VENPOD_DEBUG_RAYMARCH_FINAL_EQUIVALENCE_FAULT_DEPTH",
+            0u) != 0u;
+    spdlog::info(
+        "MID_UNDERLAY_DEPTH_CONTRACT enabled={} surfaceDepthPrepass={} nearestOracle={} "
+        "oracleFaultDepthOffset={} oracleDropReadbackFrame={} oracleRawCount={} "
+        "oracleRawStartFrame={} oracleRawIntervalFrames={} oracleRawDirSet={}",
+        debugMidUnderlayDepthContract ? 1u : 0u,
+        sparseSurfaceDepthPrepass ? 1u : 0u,
+        debugMidMeshNearestOracle ? 1u : 0u,
+        debugMidMeshNearestOracleFaultDepthOffset ? 1u : 0u,
+        debugMidMeshNearestOracleDropReadbackFrame,
+        debugMidMeshNearestOracleRawCount,
+        debugMidMeshNearestOracleRawStartFrame,
+        debugMidMeshNearestOracleRawIntervalFrames,
+        debugMidMeshNearestOracleRawDir.empty() ? 0u : 1u);
+    spdlog::info(
+        "MIDMESH_TOPOLOGY_CONFIG enabled={} dropReadbackFrame={} "
+        "rawCount={} rawStartFrame={} rawIntervalFrames={} rawDirSet={}",
+        debugMidMeshTopology ? 1u : 0u,
+        debugMidMeshTopologyDropReadbackFrame,
+        debugMidMeshTopologyRawCount,
+        debugMidMeshTopologyRawStartFrame,
+        debugMidMeshTopologyRawIntervalFrames,
+        debugMidMeshTopologyRawDir.empty() ? 0u : 1u);
+    spdlog::info(
+        "TERRAIN_EVIDENCE_CONFIG enabled={} schemaVersion=7 "
+        "ownerFormat=R32_UINT faultOwnerZero={} faultOverlapDepth={} "
+        "faultBackgroundDepth={} faultObserverMutation={} "
+        "dropReadbackFrame={} rawCount={} rawStartFrame={} "
+        "rawIntervalFrames={} rawDirSet={} backgroundCandidate={} "
+        "backgroundEquivalence={} backgroundEquivalenceFaultColor={} "
+        "finalEquivalenceFaultColor={} finalEquivalenceFaultDepth={}",
+        debugTerrainEvidence ? 1u : 0u,
+        debugTerrainEvidenceFaultOwnerZero ? 1u : 0u,
+        debugTerrainEvidenceFaultOverlapDepth ? 1u : 0u,
+        debugTerrainEvidenceFaultBackgroundDepth ? 1u : 0u,
+        debugTerrainEvidenceFaultObserverMutation ? 1u : 0u,
+        debugTerrainEvidenceDropReadbackFrame,
+        debugTerrainEvidenceRawCount,
+        debugTerrainEvidenceRawStartFrame,
+        debugTerrainEvidenceRawIntervalFrames,
+        debugTerrainEvidenceRawDir.empty() ? 0u : 1u,
+        debugRaymarchBackgroundCandidate ? 1u : 0u,
+        debugRaymarchBackgroundEquivalence ? 1u : 0u,
+        debugRaymarchBackgroundEquivalenceFaultColor ? 1u : 0u,
+        debugRaymarchFinalEquivalenceFaultColor ? 1u : 0u,
+        debugRaymarchFinalEquivalenceFaultDepth ? 1u : 0u);
+    spdlog::info(
+        "RAYMARCH_BACKGROUND_PROPAGATION_CONFIG mode={} frame={} x={} y={}",
+        debugRaymarchPreCompositeFaultMode,
+        debugRaymarchPreCompositeFaultFrame,
+        debugRaymarchPreCompositeFaultX,
+        debugRaymarchPreCompositeFaultY);
     spdlog::info(
         "RAYMARCH_FLOOR_CONFIG renderScale={:.3f} output={}x{} preset={} explicitScale={}",
         raymarchRenderScale,
@@ -1107,7 +2583,7 @@ int RunSandbox(int argc, char* argv[]) {
         renderQualityPreset.empty() ? "default" : renderQualityPreset.c_str(),
         explicitRaymarchRenderScale ? 1 : 0);
     spdlog::info(
-        "RAYMARCH_BACKGROUND_PASS_CONFIG enableRequested={} active={} scale={:.3f} explicitScale={} surfaceFill={} surfaceFillHighAltOnly={} surfaceFillWaterProof={} surfaceFillExactRepair={} clearProbe={} forceColor={} compositeDebug={} compositeForceColor={} foreground={}x{} background={}x{}",
+        "RAYMARCH_BACKGROUND_PASS_CONFIG enableRequested={} active={} scale={:.3f} explicitScale={} surfaceFill={} surfaceFillHighAltOnly={} surfaceFillWaterProof={} surfaceFillExactRepair={} foregroundMask={} clearProbe={} forceColor={} compositeDebug={} compositeForceColor={} foreground={}x{} background={}x{}",
         backgroundPassEnableRequested ? 1 : 0,
         backgroundPassActive ? 1 : 0,
         backgroundPassScale,
@@ -1116,6 +2592,7 @@ int RunSandbox(int argc, char* argv[]) {
         backgroundPassSurfaceRaymarchFillHighAltOnly ? 1 : 0,
         backgroundPassSurfaceFillWaterProofRequested ? 1 : 0,
         backgroundPassSurfaceFillExactRepairRequested ? 1 : 0,
+        backgroundPassForegroundMask ? 1 : 0,
         backgroundPassClearProbe ? 1 : 0,
         backgroundPassForceColor ? 1 : 0,
         backgroundPassCompositeDebug ? 1 : 0,
@@ -1158,9 +2635,64 @@ int RunSandbox(int argc, char* argv[]) {
     rendererConfig.backgroundPassForceColor = backgroundPassForceColor;
     rendererConfig.backgroundPassCompositeDebug = backgroundPassCompositeDebug;
     rendererConfig.backgroundPassCompositeForceColor = backgroundPassCompositeForceColor;
+    rendererConfig.backgroundPassForegroundMask = backgroundPassForegroundMask;
     rendererConfig.midPassEnabled = midPassEnableRequested;
     rendererConfig.midPassScale = midPassScale;
     rendererConfig.sparseSurfaceDepthPrepass = sparseSurfaceDepthPrepass;
+    rendererConfig.debugMidUnderlayDepthContract =
+        debugMidUnderlayDepthContract;
+    rendererConfig.debugMidMeshNearestOracle =
+        debugMidMeshNearestOracle;
+    rendererConfig.debugMidMeshNearestOracleFaultDepthOffset =
+        debugMidMeshNearestOracleFaultDepthOffset;
+    rendererConfig.debugMidMeshNearestOracleDropReadbackFrame =
+        debugMidMeshNearestOracleDropReadbackFrame;
+    rendererConfig.debugMidMeshNearestOracleRawDir =
+        debugMidMeshNearestOracleRawDir;
+    rendererConfig.debugMidMeshNearestOracleRawStartFrame =
+        debugMidMeshNearestOracleRawStartFrame;
+    rendererConfig.debugMidMeshNearestOracleRawIntervalFrames =
+        debugMidMeshNearestOracleRawIntervalFrames;
+    rendererConfig.debugMidMeshNearestOracleRawCount =
+        debugMidMeshNearestOracleRawCount;
+    rendererConfig.debugTerrainEvidence =
+        debugTerrainEvidence;
+    rendererConfig.debugTerrainEvidenceFaultOwnerZero =
+        debugTerrainEvidenceFaultOwnerZero;
+    rendererConfig.debugTerrainEvidenceFaultOverlapDepth =
+        debugTerrainEvidenceFaultOverlapDepth;
+    rendererConfig.debugTerrainEvidenceFaultBackgroundDepth =
+        debugTerrainEvidenceFaultBackgroundDepth;
+    rendererConfig.debugTerrainEvidenceFaultObserverMutation =
+        debugTerrainEvidenceFaultObserverMutation;
+    rendererConfig.debugTerrainEvidenceDropReadbackFrame =
+        debugTerrainEvidenceDropReadbackFrame;
+    rendererConfig.debugTerrainEvidenceRawDir =
+        debugTerrainEvidenceRawDir;
+    rendererConfig.debugTerrainEvidenceRawStartFrame =
+        debugTerrainEvidenceRawStartFrame;
+    rendererConfig.debugTerrainEvidenceRawIntervalFrames =
+        debugTerrainEvidenceRawIntervalFrames;
+    rendererConfig.debugTerrainEvidenceRawCount =
+        debugTerrainEvidenceRawCount;
+    rendererConfig.debugRaymarchBackgroundCandidate =
+        debugRaymarchBackgroundCandidate;
+    rendererConfig.debugRaymarchBackgroundEquivalence =
+        debugRaymarchBackgroundEquivalence;
+    rendererConfig.debugRaymarchBackgroundEquivalenceFaultColor =
+        debugRaymarchBackgroundEquivalenceFaultColor;
+    rendererConfig.debugRaymarchPreCompositeFaultMode =
+        debugRaymarchPreCompositeFaultMode;
+    rendererConfig.debugRaymarchPreCompositeFaultFrame =
+        debugRaymarchPreCompositeFaultFrame;
+    rendererConfig.debugRaymarchPreCompositeFaultX =
+        debugRaymarchPreCompositeFaultX;
+    rendererConfig.debugRaymarchPreCompositeFaultY =
+        debugRaymarchPreCompositeFaultY;
+    rendererConfig.debugRaymarchFinalEquivalenceFaultColor =
+        debugRaymarchFinalEquivalenceFaultColor;
+    rendererConfig.debugRaymarchFinalEquivalenceFaultDepth =
+        debugRaymarchFinalEquivalenceFaultDepth;
 
     // Find shader path
     std::filesystem::path exeDir = GetExecutableDirectorySandbox();
@@ -1208,6 +2740,14 @@ int RunSandbox(int argc, char* argv[]) {
     std::unordered_set<Simulation::BrickCoord, Simulation::BrickCoordHash> sparseMidMeshGpuDrawCommittedCoords;
     uint64_t sparseMidMeshGpuDrawLastDirectRenderFenceValue = 0u;
     Simulation::SparseVoxelWorld sparseVoxelWorld;
+    std::unordered_map<
+        Simulation::BrickCoord,
+        TerrainOwnershipState,
+        Simulation::BrickCoordHash> terrainOwnershipByMidTile;
+    std::unordered_map<
+        Simulation::BrickCoord,
+        ExactBrickOwnershipState,
+        Simulation::BrickCoordHash> terrainOwnershipByExactBrick;
     bool sparseVoxelWorldReady = false;
     enum class SurfaceFillWaterProofResult : uint8_t {
         ProvenWater = 1,
@@ -1339,6 +2879,12 @@ int RunSandbox(int argc, char* argv[]) {
     sparseWorldConfig.asyncSurfaceExtraction =
         sparseBackendRequested &&
         ReadUIntEnv("VENPOD_SPARSE_SURFACE_ASYNC_EXTRACTION", 0u) != 0u;
+    sparseWorldConfig.asyncSurfaceExtractionPerCoordEditGate =
+        ReadUIntEnv("VENPOD_SPARSE_SURFACE_ASYNC_PERCOORD_EDIT_GATE", 0u) != 0u;
+    // Loop 90: edited bricks are evictable (durable edits re-apply on regen);
+    // 0 restores the old permanent pin for A/B.
+    sparseWorldConfig.evictPersistentEditedBricks =
+        ReadUIntEnv("VENPOD_SPARSE_EVICT_EDITED_BRICKS", 1u) != 0u;
     sparseWorldConfig.asyncSurfaceExtractionMaxWorkers =
         ReadUIntEnv(
             "VENPOD_SPARSE_SURFACE_ASYNC_MAX_WORKERS",
@@ -1351,6 +2897,20 @@ int RunSandbox(int argc, char* argv[]) {
         ReadUIntEnv(
             "VENPOD_SPARSE_SURFACE_ASYNC_MAX_APPLY_PER_FRAME",
             sparseWorldConfig.asyncSurfaceExtractionMaxApplyPerFrame);
+    // Surface work route (Loop 86): prefer per-coord async enqueue over the blocking
+    // fork-join batch for general surface catch-up, gated per frame on async backlog
+    // and the surface-ready publish deferral backlog (the Loop 84 Probe A failure).
+    const bool sparseSurfaceRouteGeneralAsync =
+        sparseBackendRequested &&
+        ReadUIntEnv("VENPOD_SPARSE_SURFACE_ROUTE_GENERAL_ASYNC", 0u) != 0u;
+    const uint32_t sparseSurfaceRouteAsyncBacklogLimit =
+        ReadUIntEnv("VENPOD_SPARSE_SURFACE_ROUTE_ASYNC_BACKLOG_LIMIT", 512u);
+    const uint32_t sparseSurfaceRoutePublishPendingLimit =
+        ReadUIntEnv("VENPOD_SPARSE_SURFACE_ROUTE_PUBLISH_PENDING_LIMIT", 192u);
+    const uint32_t sparseSurfaceRoutePublishAgeLimit =
+        ReadUIntEnv("VENPOD_SPARSE_SURFACE_ROUTE_PUBLISH_AGE_LIMIT", 8u);
+    const uint32_t sparseSurfaceRoutePagePublishLimit =
+        ReadUIntEnv("VENPOD_SPARSE_SURFACE_ROUTE_PAGE_PUBLISH_LIMIT", 256u);
     sparseWorldConfig.persistentTerrainColumnCache =
         sparseBackendRequested &&
         ReadUIntEnv("VENPOD_SPARSE_TERRAIN_COLUMN_CACHE_PERSISTENT", 0u) != 0u;
@@ -1507,6 +3067,26 @@ int RunSandbox(int argc, char* argv[]) {
         ReadUIntEnv("VENPOD_SPARSE_VIEW_FOLLOW_TRIM_BUDGET", 256u);
     const uint32_t sparseViewFollowTrimScanBudget =
         ReadUIntEnv("VENPOD_SPARSE_VIEW_FOLLOW_TRIM_SCAN_BUDGET", 8192u);
+    // SIEGE3 ROOT-CAUSE FIX (proven causal): the view-follow stale trim sheds resident
+    // bricks by pure recency (lastTouchedFrame < frame-staleFrames). At a STATIONARY camera
+    // the per-frame request replay does not re-touch fully-resident visible terrain, so it
+    // ages past the window and is evicted with a near-empty pool -> re-requested -> regenerated
+    // a slightly different surface = the visible "terrain keeps regenerating at rest" bug.
+    // With a stationary camera there is NO flown-past terrain, so the trim has no useful job;
+    // skip it while stationary (proven: VENPOD_SPARSE_VIEW_FOLLOW_TRIM=0 eliminates the churn,
+    // and stationary is a strict subset of that). Set =1 to restore the old always-trim behavior.
+    const bool sparseViewFollowTrimWhileStationary =
+        ReadUIntEnv("VENPOD_SPARSE_VIEW_FOLLOW_TRIM_WHILE_STATIONARY", 0u) != 0u;
+    // Terrain residency follows world-XZ motion. Camera/player Y bob changes
+    // projected distance, but it should not recenter terrain interest or make
+    // the exact foreground contract churn while the player is stationary in XZ.
+    const bool sparseTerrainStreamingXzOnlyMotionDefault =
+        ReadUIntEnv("VENPOD_DEBUG_TERRAIN_STREAMING_XZ_STATIONARY", 1u) != 0u;
+    const bool sparseTerrainStreamingXzOnlyMotion =
+        sparseBackendRequested &&
+        ReadUIntEnv(
+            "VENPOD_SPARSE_TERRAIN_STREAMING_XZ_ONLY_MOTION",
+            sparseTerrainStreamingXzOnlyMotionDefault ? 1u : 0u) != 0u;
     const uint32_t sparsePressureTrimBudget =
         ReadUIntEnv("VENPOD_SPARSE_PRESSURE_TRIM_BUDGET", sparseTrimBudget);
     const bool sparsePressureTrimFreePageGuard =
@@ -1608,12 +3188,26 @@ int RunSandbox(int argc, char* argv[]) {
     const bool enableSparseTerrainSurfacePrefetchCleanThrottle =
         sparseBackendRequested &&
         ReadUIntEnv("VENPOD_SPARSE_TERRAIN_SURFACE_PREFETCH_CLEAN_THROTTLE", 0u) != 0u;
+    const bool terrainOwnershipContractRequested =
+        sparseBackendRequested &&
+        ReadUIntEnv("VENPOD_TERRAIN_OWNERSHIP_CONTRACT", 0u) != 0u;
+    const float sparseExactRequestRadiusScale =
+        std::max(1.0f, ReadFloatEnv("VENPOD_SPARSE_EXACT_REQUEST_RADIUS_SCALE", 1.4f));
+    const uint32_t sparseTerrainSurfacePrefetchDefaultDistance =
+        terrainOwnershipContractRequested
+            ? std::max(
+                3072u,
+                static_cast<uint32_t>(std::round(
+                    2560.0f * sparseExactRequestRadiusScale)))
+            : 3072u;
     const uint32_t sparseTerrainSurfacePrefetchMaxRequests =
         ReadUIntEnv("VENPOD_SPARSE_TERRAIN_SURFACE_PREFETCH_MAX_REQUESTS", 512u);
     const uint32_t sparseTerrainSurfacePrefetchReserveRequests =
         ReadUIntEnv("VENPOD_SPARSE_TERRAIN_SURFACE_PREFETCH_RESERVE_REQUESTS", 512u);
     const uint32_t sparseTerrainSurfacePrefetchDistance =
-        ReadUIntEnv("VENPOD_SPARSE_TERRAIN_SURFACE_PREFETCH_DISTANCE", 3072u);
+        ReadUIntEnv(
+            "VENPOD_SPARSE_TERRAIN_SURFACE_PREFETCH_DISTANCE",
+            sparseTerrainSurfacePrefetchDefaultDistance);
     const uint32_t sparseTerrainSurfacePrefetchStride =
         std::max(4u, ReadUIntEnv("VENPOD_SPARSE_TERRAIN_SURFACE_PREFETCH_STRIDE", 8u));
     const uint32_t sparseTerrainVisibleGenerationDrainBudget =
@@ -1655,8 +3249,12 @@ int RunSandbox(int argc, char* argv[]) {
     const bool enableSparseTerrainScreenCriticalContinuous =
         enableSparseTerrainScreenCriticalPrefetch &&
         ReadUIntEnv("VENPOD_SPARSE_TERRAIN_SCREEN_CRITICAL_CONTINUOUS", 1u) != 0u;
+    // High-altitude lower-LOD ownership is useful for true flight, but 128u was
+    // inside the normal elevated/vertical-bob gameplay envelope. At that height
+    // the active line of sight still needs exact foreground ownership; otherwise
+    // the mid raster grid visibly sharpens into exact terrain as repair catches up.
     const uint32_t sparseTerrainScreenCriticalLodThrottleMinAltitude =
-        ReadUIntEnv("VENPOD_SPARSE_TERRAIN_SCREEN_CRITICAL_LOD_THROTTLE_ALTITUDE", 128u);
+        ReadUIntEnv("VENPOD_SPARSE_TERRAIN_SCREEN_CRITICAL_LOD_THROTTLE_ALTITUDE", 384u);
     const uint32_t sparseTerrainScreenCriticalLodThrottleFarSvoPct =
         std::min(100u, ReadUIntEnv("VENPOD_SPARSE_TERRAIN_SCREEN_CRITICAL_LOD_THROTTLE_FAR_SVO_PCT", 35u));
     const uint32_t sparseTerrainScreenCriticalLodThrottleProbeMaxRequests =
@@ -1900,6 +3498,10 @@ int RunSandbox(int argc, char* argv[]) {
         3.1415926535f / 180.0f;
     const float sparseWalkTestFixedDt = static_cast<float>(
         ReadUIntEnv("VENPOD_SPARSE_WALK_TEST_FIXED_DT_MS", 0u)) / 1000.0f;
+    const bool sparseWalkTestAbsoluteYawFrame =
+        enableSparseWalkTest &&
+        sparseWalkTestFixedDt > 0.0f &&
+        ReadUIntEnv("VENPOD_SPARSE_WALK_TEST_ABSOLUTE_YAW_FRAME", 0u) != 0u;
     const bool enableSparseWalkAutoSteer =
         enableSparseWalkTest && ReadUIntEnv("VENPOD_SPARSE_WALK_AUTO_STEER", 0u) != 0u;
     const float sparseWalkAutoSteerLookahead =
@@ -2193,13 +3795,15 @@ int RunSandbox(int argc, char* argv[]) {
         ReadUIntEnv("VENPOD_SPARSE_MIN_SURFACE_FRAGMENTS", 512u);
     const bool enableSparseSurfaceUpload =
         sparseBackendRequested && ReadUIntEnv("VENPOD_SPARSE_SURFACE_UPLOAD", 1u) != 0u;
+    const uint32_t debugFreezeSurfaceUploadAfterFrame =
+        ReadUIntEnv("VENPOD_DEBUG_FREEZE_SURFACE_UPLOAD_AFTER_FRAME", 0u);
     const bool enableSparseSurfaceRaster =
         sparseBackendRequested && ReadUIntEnv("VENPOD_SPARSE_SURFACE_RASTER", 1u) != 0u;
     // MESH-MID DEFAULT-ON (L2, two-judge verified): the mid band 1024-9000 renders as
     // REAL full-res terraced raster geometry through the near's pipeline — continuous
     // with the near surface, instead of the 0.3/0.5-scale raymarch approximations.
-    // It writes the ownership stencil (ref 1), so the fullscreen raymarch skips those
-    // pixels; GPU cost measured ~+2ms (engine is CPU-bound). Set =0 for the old path.
+    // It writes the mid/fallback stencil, so the fullscreen far/background raymarch
+    // and the optional mid-only overlay skip those pixels. Set =0 for the old path.
     const bool enableSparseMidMesh =
         sparseBackendRequested &&
         enableSparseSurfaceRaster &&
@@ -2441,6 +4045,16 @@ int RunSandbox(int argc, char* argv[]) {
             std::max<uint32_t>(1024u, sparseHiddenExactMissSurfaceBudget));
     const bool enableSparseMidVoxelRender =
         sparseBackendRequested && ReadUIntEnv("VENPOD_SPARSE_MID_VOXEL_RENDER", 1u) != 0u;
+    const bool debugFreezeMidMovementSystems =
+        sparseBackendRequested && ReadUIntEnv("VENPOD_DEBUG_FREEZE_MID_MOVEMENT", 0u) != 0u;
+    const bool debugFreezeMidClipmapInterest =
+        sparseBackendRequested && ReadUIntEnv("VENPOD_DEBUG_FREEZE_MID_CLIPMAP_INTEREST", 0u) != 0u;
+    const bool debugFreezeMidMeshRebuild =
+        sparseBackendRequested && ReadUIntEnv("VENPOD_DEBUG_FREEZE_MID_MESH_REBUILD", 0u) != 0u;
+    const bool debugFreezeMidCpuRebuild =
+        sparseBackendRequested && ReadUIntEnv("VENPOD_DEBUG_FREEZE_MID_CPU_REBUILD", 0u) != 0u;
+    const uint32_t debugFreezeMidAfterFrame =
+        ReadUIntEnv("VENPOD_DEBUG_FREEZE_MID_AFTER_FRAME", 240u);
     // Stable default: keep raster surfaces to a world-space near ownership
     // radius. Camera-shaped snapshots caused yaw-dependent holes/flicker, but
     // drawing every cached resident surface lets stale/off-axis near geometry
@@ -2483,6 +4097,38 @@ int RunSandbox(int argc, char* argv[]) {
         ReadUIntEnv("VENPOD_SPARSE_STARTUP_PRE_PUBLISH_SURFACE_EXTRACTION_MAX_MS", 40u));
     const float sparsePostOpenPrePublishSurfaceExtractionMaxMs = static_cast<float>(
         ReadUIntEnv("VENPOD_SPARSE_POST_OPEN_PRE_PUBLISH_SURFACE_EXTRACTION_MAX_MS", 40u));
+    const uint32_t sparsePrePublishGeneralSurfaceBudget =
+        ReadUIntEnv(
+            "VENPOD_SPARSE_PRE_PUBLISH_GENERAL_SURFACE_BUDGET",
+            std::numeric_limits<uint32_t>::max());
+    const uint32_t sparsePrePublishEditGeneralSurfaceBudget =
+        ReadUIntEnv(
+            "VENPOD_SPARSE_PRE_PUBLISH_EDIT_GENERAL_SURFACE_BUDGET",
+            std::numeric_limits<uint32_t>::max());
+    const uint32_t sparsePrePublishPostEditGeneralSurfaceBudget =
+        ReadUIntEnv(
+            "VENPOD_SPARSE_PRE_PUBLISH_POST_EDIT_GENERAL_SURFACE_BUDGET",
+            std::numeric_limits<uint32_t>::max());
+    const uint32_t sparsePrePublishPostEditGeneralSpillFrames =
+        ReadUIntEnv(
+            "VENPOD_SPARSE_PRE_PUBLISH_POST_EDIT_GENERAL_SPILL_FRAMES",
+            0u);
+    const float sparsePrePublishPostEditGeneralSpillPressureMs =
+        ReadFloatEnv(
+            "VENPOD_SPARSE_PRE_PUBLISH_POST_EDIT_GENERAL_SPILL_PRESSURE_MS",
+            16.0f);
+    const float sparsePrePublishStackedClipmapPrepThresholdMs =
+        ReadFloatEnv(
+            "VENPOD_SPARSE_PRE_PUBLISH_STACKED_CLIPMAP_PREP_THRESHOLD_MS",
+            0.0f);
+    const uint32_t sparsePrePublishStackedGeneralSurfaceBudget =
+        ReadUIntEnv(
+            "VENPOD_SPARSE_PRE_PUBLISH_STACKED_GENERAL_SURFACE_BUDGET",
+            std::numeric_limits<uint32_t>::max());
+    const uint32_t sparsePrePublishHiddenTrackedSurfaceBudget =
+        ReadUIntEnv(
+            "VENPOD_SPARSE_PRE_PUBLISH_HIDDEN_TRACKED_SURFACE_BUDGET",
+            std::numeric_limits<uint32_t>::max());
     const uint32_t sparsePhysicsBrickBudget =
         ReadUIntEnv("VENPOD_SPARSE_PHYSICS_BRICK_BUDGET", 8u);
     const uint32_t sparsePhysicsMoveBudget =
@@ -2525,7 +4171,7 @@ int RunSandbox(int argc, char* argv[]) {
         sparseBackendRequested &&
         ReadUIntEnv("VENPOD_SPARSE_SURFACE_RASTER_DYNAMIC_PROMOTION", 1u) != 0u;
     const std::string sparseSurfaceRasterPromotionPolicy =
-        ReadLowerEnvString("VENPOD_SPARSE_SURFACE_PROMOTION_POLICY", "strict");
+        ReadLowerEnvString("VENPOD_SPARSE_SURFACE_PROMOTION_POLICY", "bounded_repair");
     const bool sparseSurfaceRasterPromotionPolicyBoundedRepair =
         sparseSurfaceRasterPromotionPolicy == "bounded_repair" ||
         sparseSurfaceRasterPromotionPolicy == "bounded-repair";
@@ -2556,6 +4202,12 @@ int RunSandbox(int argc, char* argv[]) {
         static_cast<float>(ReadUIntEnv(
             "VENPOD_SPARSE_SURFACE_RASTER_MAX_DISTANCE",
             sparseSurfaceRasterDefaultDistance));
+    // The public exact surface boundary is terrain ownership, not a physical
+    // sphere around the camera. In elevated/downward views a 3D sphere cuts
+    // across visible ground and lets the mid underlay sharpen in-camera.
+    const bool sparseSurfaceRasterUseXzClip =
+        sparseBackendRequested &&
+        ReadUIntEnv("VENPOD_SPARSE_SURFACE_RASTER_XZ_CLIP", 1u) != 0u;
     const uint32_t sparseSurfaceRasterPromotionMaxShaderNonReady =
         ReadUIntEnv("VENPOD_SPARSE_SURFACE_PROMOTION_MAX_SHADER_NONREADY", 0u);
     const uint32_t sparseSurfaceRasterPromotionMaxHiddenExactMissing =
@@ -2563,7 +4215,7 @@ int RunSandbox(int argc, char* argv[]) {
     const uint32_t sparseSurfaceRasterLegacyDemotionMaxShaderNonReady =
         ReadUIntEnv(
             "VENPOD_SPARSE_SURFACE_DEMOTION_MAX_SHADER_NONREADY",
-            48u);
+            sparseSurfaceRasterPromotionPolicyBoundedRepair ? 512u : 48u);
     const uint32_t sparseSurfaceRasterDemotionMaxShaderNonReady =
         ReadUIntEnv(
             "VENPOD_SPARSE_SURFACE_PROMOTION_SHADER_NONREADY_DEMOTE_BOUND",
@@ -2652,6 +4304,11 @@ int RunSandbox(int argc, char* argv[]) {
         ReadUIntEnv("VENPOD_SPARSE_SURFACE_FULL_CATCHUP_EDIT_IDLE_FRAMES", 30u);
     uint64_t sparseSurfaceCatchupLastEditRevision = 0;
     uint64_t sparseSurfaceCatchupLastEditFrame = 0;
+    // Live stroke window for the mid-mesh edit suppression (Loop 87 addendum):
+    // while a stroke is active the mesh suppresses whole edit columns so the
+    // raymarch renders the live stroke; on window close the edited height tiles
+    // are re-queued so the Y-aware rule heals the mesh over air-stroke columns.
+    bool sparseMidMeshEditStrokeLive = false;
     uint32_t sparseSurfaceUploadedSerial = 0;
     bool sparseSurfaceUploadedCullValid = false;
     uint64_t sparseSurfaceLastCullFrame = 0;
@@ -2678,6 +4335,115 @@ int RunSandbox(int argc, char* argv[]) {
     bool sparseMidMeshUploadedCullValid = false;
     glm::vec3 sparseMidMeshUploadedCullCamera{0.0f, 0.0f, 0.0f};
     glm::vec3 sparseMidMeshUploadedCullForward{0.0f, 0.0f, 1.0f};
+    struct MidMeshPublicationDebugState {
+        uint32_t faceCount = 0;
+        uint32_t mergeCells = 0;
+        uint32_t childMask = 0;
+        uint64_t contentVersion = 0;
+    };
+    std::unordered_map<
+        Simulation::BrickCoord,
+        MidMeshPublicationDebugState,
+        Simulation::BrickCoordHash> sparseMidMeshDebugPublishedState;
+    std::unordered_map<
+        Simulation::BrickCoord,
+        uint64_t,
+        Simulation::BrickCoordHash> sparseMidMeshDebugMissingSinceFrame;
+    struct MidMeshPublicationIdentity {
+        Simulation::BrickCoord coord;
+        uint64_t contentSerial = 0;
+        uint64_t cacheRevision = 0;
+
+        bool operator==(const MidMeshPublicationIdentity& other) const {
+            return
+                coord == other.coord &&
+                contentSerial == other.contentSerial &&
+                cacheRevision == other.cacheRevision;
+        }
+    };
+    struct MidMeshPublicationIdentityHash {
+        size_t operator()(const MidMeshPublicationIdentity& identity) const noexcept {
+            size_t hash = Simulation::BrickCoordHash{}(identity.coord);
+            hash ^= std::hash<uint64_t>{}(identity.contentSerial) +
+                0x9e3779b97f4a7c15ull + (hash << 6u) + (hash >> 2u);
+            hash ^= std::hash<uint64_t>{}(identity.cacheRevision) +
+                0x9e3779b97f4a7c15ull + (hash << 6u) + (hash >> 2u);
+            return hash;
+        }
+    };
+    struct MidMeshPublicationContentIdentity {
+        Simulation::BrickCoord coord;
+        uint64_t contentSerial = 0;
+
+        bool operator==(const MidMeshPublicationContentIdentity& other) const {
+            return coord == other.coord && contentSerial == other.contentSerial;
+        }
+    };
+    struct MidMeshPublicationContentIdentityHash {
+        size_t operator()(
+            const MidMeshPublicationContentIdentity& identity) const noexcept {
+            size_t hash = Simulation::BrickCoordHash{}(identity.coord);
+            hash ^= std::hash<uint64_t>{}(identity.contentSerial) +
+                0x9e3779b97f4a7c15ull + (hash << 6u) + (hash >> 2u);
+            return hash;
+        }
+    };
+    struct MidMeshPublicationLifecycle {
+        uint64_t generationReadyFrame = UINT64_MAX;
+        uint64_t cpuReadyFrame = UINT64_MAX;
+        uint64_t stagedFrame = UINT64_MAX;
+        uint64_t copiedFrame = UINT64_MAX;
+        uint64_t activeFrame = UINT64_MAX;
+    };
+    struct MidMeshPublicationActiveState {
+        MidMeshPublicationIdentity identity;
+        uint32_t slot = UINT32_MAX;
+        int32_t originX = 0;
+        int32_t originZ = 0;
+        int32_t ring = -1;
+        uint32_t cellSize = 0;
+        uint32_t buildVersion = 0xFFFFFFFFu;
+        uint32_t mergeCells = 0xFFFFFFFFu;
+        uint32_t childMask = 0xFFFFFFFFu;
+        uint32_t faceCount = 0;
+        bool cullDistanceEnabled = false;
+        bool cullFrustumEnabled = false;
+        float cullCameraX = 0.0f;
+        float cullCameraZ = 0.0f;
+        float cullMinDistance = 0.0f;
+        float cullMaxDistance = 0.0f;
+        float cullPadding = 0.0f;
+        std::vector<uint32_t> packedSamples;
+    };
+    std::unordered_map<
+        MidMeshPublicationIdentity,
+        MidMeshPublicationLifecycle,
+        MidMeshPublicationIdentityHash> sparseMidMeshPublicationLifecycle;
+    std::unordered_map<
+        MidMeshPublicationContentIdentity,
+        uint64_t,
+        MidMeshPublicationContentIdentityHash>
+        sparseMidMeshGenerationReadyFrame;
+    std::unordered_map<
+        Simulation::BrickCoord,
+        MidMeshPublicationActiveState,
+        Simulation::BrickCoordHash> sparseMidMeshPublicationActive;
+    std::unordered_set<uint32_t> sparseMidMeshPackedSampleFramesWritten;
+    std::unordered_set<
+        Simulation::BrickCoord,
+        Simulation::BrickCoordHash> sparseMidMeshPublicationDesired;
+    std::unordered_set<
+        Simulation::BrickCoord,
+        Simulation::BrickCoordHash> sparseMidMeshPublicationPostHold;
+    std::unordered_set<
+        Simulation::BrickCoord,
+        Simulation::BrickCoordHash> sparseMidMeshPublicationSuppressedNew;
+    std::unordered_set<
+        Simulation::BrickCoord,
+        Simulation::BrickCoordHash> sparseMidMeshPublicationSuppressedDirty;
+    std::unordered_set<
+        Simulation::BrickCoord,
+        Simulation::BrickCoordHash> sparseMidMeshPublicationHeldChildren;
     // Back-off latch: when a mid-mesh build/upload FAILS (e.g. the snapshot overflows
     // a GPU cap in dense terrain), the success-only cull latch never advances, so the
     // cull-translation trigger keeps firing the full ~39ms BuildMidHeightSurfaceSnapshot
@@ -2876,6 +4642,13 @@ int RunSandbox(int argc, char* argv[]) {
     sparseClipmapConfig.enableGpuMidEditBake =
         sparseClipmapConfig.enableGpuMidVoxelGeneration &&
         ReadUIntEnv("VENPOD_MID_EDIT_BAKE", 1u) != 0u;
+    // Edit-invalidated mid-brick regen budget (PumpEditedBrickRegens). Default 2:
+    // on the CPU path a regen is ~2.5ms (2/frame caps the hitch); under the GPU
+    // bake the pump CLEARS the brick's samples and the refill lands only when the
+    // gen pass runs, so pumping MORE per frame WIDENS the mid-stroke miss window
+    // (measured: budget 16 -> frame300 carve void 17,633 blue px vs 5,078 at 2).
+    const uint32_t sparseMidEditRegenBudget = ReadUIntEnv(
+        "VENPOD_SPARSE_EDIT_MID_REGEN_BUDGET", 2u);
     // Phase 2: GROW the detailed mid-voxel render-distance bubble when GPU sample
     // generation is on. The CPU pump no longer pays the per-voxel fill (skip in
     // GenerateVoxelBrickPayload), so the bottleneck is no longer generation — it's
@@ -3236,6 +5009,81 @@ int RunSandbox(int argc, char* argv[]) {
     // Loop E: work-stealing pre-pass distribution (balance the 50x-skewed per-tile extraction cost).
     const bool sparseMidMeshWorkSteal =
         ReadUIntEnv("VENPOD_MIDMESH_WORKSTEAL", 0u) != 0u;
+    const uint32_t sparseMidMeshChildHandoffMode =
+        std::clamp(ReadUIntEnv("VENPOD_MIDMESH_CHILD_HANDOFF", 0u), 0u, 2u);
+    const bool debugMidMeshNeighborStitch =
+        ReadUIntEnv(
+            "VENPOD_DEBUG_MIDMESH_NEIGHBOR_STITCH",
+            1u) != 0u;
+    const bool debugMidMeshPublicationContract =
+        debugMidMeshNeighborStitch ||
+        ReadUIntEnv(
+            "VENPOD_DEBUG_MIDMESH_PUBLICATION_CONTRACT",
+            0u) != 0u;
+    const bool debugMidMeshWaveTrace =
+        ReadUIntEnv("VENPOD_DEBUG_MIDMESH_WAVE_TRACE", 0u) != 0u;
+    const uint32_t debugMidMeshWaveTraceBinSize =
+        std::max(32u, ReadUIntEnv("VENPOD_DEBUG_MIDMESH_WAVE_TRACE_BIN", 256u));
+    const uint32_t debugMidMeshWaveTraceMaxBins =
+        std::clamp(ReadUIntEnv("VENPOD_DEBUG_MIDMESH_WAVE_TRACE_BINS", 48u), 1u, 128u);
+    const bool debugMidMeshDrawTrace =
+        ReadUIntEnv("VENPOD_DEBUG_MIDMESH_DRAW_TRACE", 0u) != 0u;
+    const bool debugDisableMidMeshSkirts =
+        ReadUIntEnv("VENPOD_DEBUG_MIDMESH_DISABLE_SKIRTS", 0u) != 0u;
+    spdlog::info(
+        "MIDMESH_GEOMETRY_DIAGNOSTIC disableSkirts={} neighborStitch={}",
+        debugDisableMidMeshSkirts ? 1u : 0u,
+        debugMidMeshNeighborStitch ? 1u : 0u);
+    const uint32_t debugMidMeshDrawTraceMaxRows =
+        std::clamp(ReadUIntEnv("VENPOD_DEBUG_MIDMESH_DRAW_TRACE_MAX_ROWS", 256u), 16u, 4096u);
+    const bool debugExactCoverage =
+        sparseBackendRequested &&
+        ReadUIntEnv("VENPOD_DEBUG_EXACT_COVERAGE", 0u) != 0u;
+    const uint32_t debugExactCoverageInterval =
+        std::max(1u, ReadUIntEnv("VENPOD_DEBUG_EXACT_COVERAGE_INTERVAL", 20u));
+    const uint32_t debugExactCoverageMaxTiles =
+        ReadUIntEnv("VENPOD_DEBUG_EXACT_COVERAGE_MAX_TILES", 4096u);
+    const uint32_t debugExactCoverageMaxBricksPerTile =
+        ReadUIntEnv("VENPOD_DEBUG_EXACT_COVERAGE_MAX_BRICKS_PER_TILE", 8192u);
+    const bool terrainOwnershipContract =
+        sparseBackendRequested &&
+        ReadUIntEnv("VENPOD_TERRAIN_OWNERSHIP_CONTRACT", 0u) != 0u;
+    const uint32_t terrainOwnershipLogInterval =
+        std::max(1u, ReadUIntEnv("VENPOD_TERRAIN_OWNERSHIP_LOG_INTERVAL", 20u));
+    const float terrainOwnershipVisiblePadding =
+        std::max(0.0f, ReadFloatEnv("VENPOD_TERRAIN_OWNERSHIP_VISIBLE_PADDING", 192.0f));
+    const float terrainOwnershipSubpixelThreshold =
+        std::max(0.0f, ReadFloatEnv("VENPOD_TERRAIN_OWNERSHIP_SUBPIXEL_PX", 0.75f));
+    const float terrainOwnershipFarSafeSwapDistance =
+        std::max(
+            0.0f,
+            ReadFloatEnv(
+                "VENPOD_TERRAIN_OWNERSHIP_FAR_SAFE_DISTANCE",
+                sparseExactNearDistance + 1024.0f));
+    // MAX_HOLD_FRAMES is the pre-dissolve stabilization hold for a visible
+    // ready brick (0 = never dissolve while visible: hold until out-of-view).
+    // DITHER_FRAMES hash-jitters each brick's dissolve start so neighbouring
+    // bricks do not begin fading on the same frame. DISSOLVE_FRAMES is how
+    // long the per-face fade-in runs; a visible brick NEVER commits in one
+    // frame (the old timeout pop) - it either dissolves or waits.
+    const uint32_t terrainOwnershipMaxHoldFrames =
+        ReadUIntEnv("VENPOD_TERRAIN_OWNERSHIP_MAX_HOLD_FRAMES", 30u);
+    const uint32_t terrainOwnershipDitherFrames =
+        ReadUIntEnv("VENPOD_TERRAIN_OWNERSHIP_DITHER_FRAMES", 45u);
+    const uint32_t terrainOwnershipDissolveFrames =
+        ReadUIntEnv("VENPOD_TERRAIN_OWNERSHIP_DISSOLVE_FRAMES", 60u);
+    const uint32_t terrainOwnershipInstantRecommitWindow =
+        ReadUIntEnv("VENPOD_TERRAIN_OWNERSHIP_RECOMMIT_WINDOW_FRAMES", 120u);
+    const bool debugDisableMidMeshChildSuppression =
+        ReadUIntEnv("VENPOD_DEBUG_DISABLE_MIDMESH_CHILD_SUPPRESSION", 0u) != 0u;
+    const bool debugDisableMidMeshDirtyRedraw =
+        ReadUIntEnv("VENPOD_DEBUG_DISABLE_MIDMESH_DIRTY_REDRAW", 0u) != 0u;
+    const bool debugSuppressNearMidMeshDirtyUpload =
+        ReadUIntEnv("VENPOD_DEBUG_SUPPRESS_NEAR_MIDMESH_DIRTY_UPLOAD", 0u) != 0u;
+    const float debugSuppressNearMidMeshDirtyUploadDistance =
+        std::max(
+            0.0f,
+            ReadFloatEnv("VENPOD_DEBUG_SUPPRESS_NEAR_MIDMESH_DIRTY_DISTANCE", sparseExactNearDistance));
     const uint32_t sparseMidMeshLodBaseMerge =
         std::max(1u, ReadUIntEnv("VENPOD_SPARSE_MID_MESH_LOD_BASE_MERGE", 1u));
     // Default merge cap 2 (was 4): both visual judges ranked the finer distant
@@ -3249,14 +5097,21 @@ int RunSandbox(int argc, char* argv[]) {
         ReadUIntEnv("VENPOD_SPARSE_MID_MESH_DISTANCE_CULL", 1u) != 0u;
     const bool sparseMidMeshFrustumCull =
         ReadUIntEnv("VENPOD_SPARSE_MID_MESH_FRUSTUM_CULL", 0u) != 0u;
-    // Default 0: the mesh is the always-present terrain floor under and around the
-    // camera. Any positive min leaves a disc/annulus that the near raster does NOT
-    // reliably cover at altitude (its interest hugs the camera, not the ground far
-    // below) — that gap rendered as the giant dark band (user round 3). Verified both
-    // ways at min=0: high-altitude clean (V2 A/B) AND ground-level identical to the
-    // pre-mesh-floor baseline (the near surface overdraws the mesh where resident).
+    // Default 0: the mesh is the always-present terrain fallback under and around
+    // the camera. It draws only where exact raster did not already claim stencil;
+    // raising this can prove mid ownership in mode 94, but creates holes whenever
+    // exact coverage is not ready for those pixels.
+    const float sparseMidMeshNearExclusionDistance =
+        std::max(
+            0.0f,
+            ReadFloatEnv("VENPOD_SPARSE_MID_MESH_NEAR_EXCLUSION_DISTANCE", 0.0f));
+    const bool sparseMidMeshExcludePublicExact =
+        sparseBackendRequested &&
+        ReadUIntEnv("VENPOD_SPARSE_MID_MESH_EXCLUDE_PUBLIC_EXACT", 0u) != 0u;
     const float sparseMidMeshMinDistance =
-        std::max(0.0f, ReadFloatEnv("VENPOD_SPARSE_MID_MESH_MIN_DISTANCE", 0.0f));
+        std::max(
+            0.0f,
+            ReadFloatEnv("VENPOD_SPARSE_MID_MESH_MIN_DISTANCE", 0.0f));
     // QUALITY KNOB: =13900 extends the mesh over the 9000-13900 far band, replacing
     // the far field's coarse slab walls with real terraced geometry (layer-A/B
     // verified) — but ground-walk fps measured 15-24 vs 31-54 at 9000 (the per-move
@@ -3268,6 +5123,14 @@ int RunSandbox(int argc, char* argv[]) {
         ReadFloatEnv("VENPOD_SPARSE_MID_MESH_MAX_DISTANCE", sparseClipmapPolicy.Config().endDistance));
     const float sparseMidMeshCullPadding =
         std::max(0.0f, ReadFloatEnv("VENPOD_SPARSE_MID_MESH_CULL_PADDING", 192.0f));
+    const bool sparseMidMeshSuppressVisibleDirtyUpload =
+        ReadUIntEnv("VENPOD_SPARSE_MID_MESH_SUPPRESS_VISIBLE_DIRTY_UPLOAD", 0u) != 0u;
+    const bool sparseMidMeshSuppressVisibleNewUpload =
+        ReadUIntEnv("VENPOD_SPARSE_MID_MESH_SUPPRESS_VISIBLE_NEW_UPLOAD", 0u) != 0u;
+    const float sparseMidMeshSuppressVisibleDirtyPadding =
+        std::max(
+            0.0f,
+            ReadFloatEnv("VENPOD_SPARSE_MID_MESH_SUPPRESS_VISIBLE_DIRTY_PADDING", sparseMidMeshCullPadding));
     const float sparseMidMeshCullRebuildDistance =
         std::max(32.0f, ReadFloatEnv("VENPOD_SPARSE_MID_MESH_CULL_REBUILD_DISTANCE", 256.0f));
     // The mid-mesh is a full ~1.5M-face CPU snapshot rebuild (~60-86ms). Streaming
@@ -3302,7 +5165,7 @@ int RunSandbox(int argc, char* argv[]) {
         // Same for the voxel world's RefreshStats (fired ~84x/frame from bookkeeping).
         sparseVoxelWorld.SetStatsRefreshOncePerFrame(true);
         spdlog::info(
-            "Sparse mid clipmap {}: start={:.0f} end={:.0f} cell={:.0f} rings={} tileRadius={} tileSide={} maxTiles={} voxelSlots={} voxelInterest={}pct motion={}x@{:.0f} interestInterval={} footprintSignature={} voxelInterestReuse={}/{} backlogAware={} pumpBudgetMs={:.2f} drainDiag={} fallbackClassifier={} fallbackContractDiag={} farSvoFallbackProof={} asyncNoncritical={} asyncVisibleCritical={} parallelPump={} persistentParallelPump={} parallelPumpWorkers={} parallelPumpMin={} sharedColumnCache={} directFootprint={} parallelWorkerColumnCache={} budget={}",
+            "Sparse mid clipmap {}: start={:.0f} end={:.0f} cell={:.0f} rings={} tileRadius={} tileSide={} maxTiles={} voxelSlots={} voxelInterest={}pct motion={}x@{:.0f} interestInterval={} footprintSignature={} voxelInterestReuse={}/{} backlogAware={} pumpBudgetMs={:.2f} hardBudgetMs={:.2f} drainDiag={} fallbackClassifier={} fallbackContractDiag={} farSvoFallbackProof={} asyncNoncritical={} asyncVisibleCritical={} parallelPump={} persistentParallelPump={} parallelPumpWorkers={} parallelPumpMin={} sharedColumnCache={} directFootprint={} parallelWorkerColumnCache={} budget={}",
             sparseClipmapPolicy.IsEnabled() ? "enabled" : "disabled",
             sparseClipmapPolicy.Config().startDistance,
             sparseClipmapPolicy.Config().endDistance,
@@ -3321,6 +5184,7 @@ int RunSandbox(int argc, char* argv[]) {
             sparseClipmapPolicy.Config().voxelInterestSignatureReuseMaxAgeFrames,
             sparseClipmapPolicy.Config().backlogAwarePump ? 1 : 0,
             sparseClipmapPolicy.Config().pumpBudgetMs,
+            sparseClipmapPolicy.Config().voxelPumpHardBudgetMs,
             sparseClipmapPolicy.Config().drainReuseDiagnostics ? 1 : 0,
             sparseClipmapPolicy.Config().fallbackValidityClassifier ? 1 : 0,
             sparseClipmapPolicy.Config().fallbackContractDiagnostics ? 1 : 0,
@@ -3336,6 +5200,15 @@ int RunSandbox(int argc, char* argv[]) {
             sparseClipmapPolicy.Config().parallelWorkerColumnCache ? 1 : 0,
             sparseMidClipmapTileBudget);
     }
+    spdlog::info(
+        "Sparse surface work route config: routeGeneralAsync={} asyncBacklogLimit={} "
+        "publishPendingLimit={} publishAgeLimit={} pagePublishLimit={} asyncExtraction={}",
+        sparseSurfaceRouteGeneralAsync ? 1 : 0,
+        sparseSurfaceRouteAsyncBacklogLimit,
+        sparseSurfaceRoutePublishPendingLimit,
+        sparseSurfaceRoutePublishAgeLimit,
+        sparseSurfaceRoutePagePublishLimit,
+        sparseWorldConfig.asyncSurfaceExtraction ? 1 : 0);
 
     // DEV-ONLY (VENPOD_GPU_MIDGEN_POC): Phase-0 proof-of-concept that a compute
     // shader can generate a mid-voxel LOD brick byte-identically to the CPU
@@ -3621,6 +5494,19 @@ int RunSandbox(int argc, char* argv[]) {
         if (enableSparseMidMesh && enableSparseSurfaceUpload) {
             SparseSurfaceGpuConfig midMeshConfig;
             midMeshConfig.maxFaces = sparseMidMeshMaxFaces;
+            midMeshConfig.debugTopologyReadback =
+                debugMidMeshTopology &&
+                !debugMidMeshTopologyRawDir.empty();
+            midMeshConfig.debugTopologyRawDir =
+                debugMidMeshTopologyRawDir;
+            midMeshConfig.debugTopologyRawStartFrame =
+                debugMidMeshTopologyRawStartFrame;
+            midMeshConfig.debugTopologyRawIntervalFrames =
+                debugMidMeshTopologyRawIntervalFrames;
+            midMeshConfig.debugTopologyRawCount =
+                debugMidMeshTopologyRawCount;
+            midMeshConfig.debugTopologyDropReadbackFrame =
+                debugMidMeshTopologyDropReadbackFrame;
             if (sparseMidMeshGpuDrawDirect) {
                 MidMeshGpuExtractConfig directExtractConfig;
                 directExtractConfig.maxTiles = std::max(1u, sparseClipmapConfig.maxTiles);
@@ -4340,10 +6226,15 @@ int RunSandbox(int argc, char* argv[]) {
     // world directions (degrees; 0 = +X "north").
     float cameraYaw = static_cast<float>(ReadIntEnv("VENPOD_CAMERA_INITIAL_YAW_DEG", 0)) *
                       3.1415926535f / 180.0f;
+    float sparseWalkTestInitialYaw = cameraYaw;
 
     // Player physics for walking on terrain
     float cameraVelocityY = 0.0f;  // Vertical velocity for gravity
     const float gravity = -50.0f;  // Gravity acceleration (units/s^2)
+    // Jump feel (Loop 91): coyote window + press buffer so terrace-edge grounding
+    // flicker cannot eat jump inputs.
+    float sparseJumpCoyoteAgeSeconds = 999.0f;
+    float sparseJumpBufferAgeSeconds = 999.0f;
     const float playerHeight = 6.0f;  // Player eye height above ground (voxels)
     const float stepHeight = 2.5f;  // Max step height for climbing (voxels)
     const float playerRadius =
@@ -4435,6 +6326,7 @@ int RunSandbox(int argc, char* argv[]) {
                     scenicSpawn.groundY);
             }
         }
+        sparseWalkTestInitialYaw = cameraYaw;
 
         if (enableSparseTerrainScreenCriticalPrefetch &&
             ReadUIntEnv("VENPOD_SPARSE_STARTUP_SCREEN_CRITICAL_PREWARM", 1u) != 0u &&
@@ -4951,10 +6843,31 @@ int RunSandbox(int argc, char* argv[]) {
     std::vector<ExactSurfaceNonCoverageAuditSample> exactSurfaceNonCoverageAuditSamples;
     std::filesystem::path exactSurfaceNonCoverageAuditOutput;
     bool exactSurfaceNonCoverageAuditWritten = false;
+    const bool exactSurfaceNonCoverageGenerateMidUnderlaySamples =
+        ReadUIntEnv("VENPOD_MID_UNDERLAY_EXACT_AUDIT", 0u) != 0u;
+    const uint32_t exactSurfaceNonCoverageMidUnderlayMaxSamples =
+        std::max(1u, ReadUIntEnv("VENPOD_MID_UNDERLAY_EXACT_AUDIT_MAX_SAMPLES", 512u));
+    const uint32_t exactSurfaceNonCoverageMidUnderlayStride =
+        std::max(1u, ReadUIntEnv("VENPOD_MID_UNDERLAY_EXACT_AUDIT_STRIDE", 8u));
+    std::vector<MidUnderlayAuditPixel> exactSurfaceNonCoverageMidUnderlayPixels;
+    if (const char* auditPixels = std::getenv("VENPOD_MID_UNDERLAY_EXACT_AUDIT_PIXELS");
+        auditPixels && auditPixels[0] != '\0') {
+        exactSurfaceNonCoverageMidUnderlayPixels =
+            LoadMidUnderlayAuditPixels(
+                auditPixels,
+                exactSurfaceNonCoverageMidUnderlayMaxSamples);
+        spdlog::info(
+            "Mid underlay exact audit loaded pixel input={} pixels={}",
+            auditPixels,
+            exactSurfaceNonCoverageMidUnderlayPixels.size());
+    }
     if (const char* auditInput = std::getenv("VENPOD_EXACT_SURFACE_NONCOVERAGE_AUDIT_INPUT");
         auditInput && auditInput[0] != '\0') {
         exactSurfaceNonCoverageAuditSamples =
             LoadExactSurfaceNonCoverageAuditSamples(auditInput);
+    }
+    if (!exactSurfaceNonCoverageAuditSamples.empty() ||
+        exactSurfaceNonCoverageGenerateMidUnderlaySamples) {
         if (const char* auditOutput = std::getenv("VENPOD_EXACT_SURFACE_NONCOVERAGE_AUDIT_OUTPUT");
             auditOutput && auditOutput[0] != '\0') {
             exactSurfaceNonCoverageAuditOutput = auditOutput;
@@ -4965,11 +6878,13 @@ int RunSandbox(int argc, char* argv[]) {
             exactSurfaceNonCoverageAuditOutput = "exact_surface_noncoverage_audit.csv";
         }
         spdlog::info(
-            "Exact surface noncoverage audit enabled: input={} output={} frame={} samples={}",
-            auditInput,
+            "Exact surface noncoverage audit enabled: output={} frame={} samples={} generateMidUnderlay={} maxSamples={} stride={}",
             exactSurfaceNonCoverageAuditOutput.string(),
             exactSurfaceNonCoverageAuditFrame,
-            exactSurfaceNonCoverageAuditSamples.size());
+            exactSurfaceNonCoverageAuditSamples.size(),
+            exactSurfaceNonCoverageGenerateMidUnderlaySamples ? 1u : 0u,
+            exactSurfaceNonCoverageMidUnderlayMaxSamples,
+            exactSurfaceNonCoverageMidUnderlayStride);
     }
     const uint32_t exactRequestLifecycleAuditFrame =
         ReadUIntEnv("VENPOD_EXACT_REQUEST_LIFECYCLE_AUDIT_FRAME", 300u);
@@ -5223,7 +7138,17 @@ int RunSandbox(int argc, char* argv[]) {
     float perfSparseRequestDiagnosticSeedMs = 0.0f;
     float perfSparseRequestMissFeedbackMs = 0.0f;
     float perfSparseRequestHiddenExactMs = 0.0f;
+    float perfSparseRequestHiddenExactWaterProbeMs = 0.0f;
+    float perfSparseRequestHiddenExactGeneralProbeMs = 0.0f;
+    float perfSparseRequestHiddenExactCandidatesMs = 0.0f;
+    float perfSparseRequestHiddenExactAuditMs = 0.0f;
     float perfSparseGenerationPrepMs = 0.0f;
+    float perfSparseGenerationLoopsMs = 0.0f;
+    float perfSparseGenerationPumpMs = 0.0f;
+    float perfSparseGenerationFlushMs = 0.0f;
+    uint32_t perfSparseGenerationTerrainCriticalGenerated = 0u;
+    uint32_t perfSparseGenerationHiddenExactGenerated = 0u;
+    uint32_t perfSparseGenerationHiddenExactTracked = 0u;
     float perfSparseClipmapPrepMs = 0.0f;
     float perfSparseClipmapInterestMs = 0.0f;
     float perfSparseClipmapBudgetMs = 0.0f;
@@ -5304,6 +7229,7 @@ int RunSandbox(int argc, char* argv[]) {
     float perfPostGenerationMsLastFrame = 0.0f;
     float perfInputEndMsLastFrame = 0.0f;
     float perfFrameBodyMsLastFrame = 0.0f;
+    float perfFrameBodyMsForRaw = 0.0f;
     float schedulerPredictedFrameMs = 16.67f;
     float schedulerFrameDebtMs = 0.0f;
     float schedulerBudgetPressureMs = 16.67f;
@@ -5805,6 +7731,13 @@ int RunSandbox(int argc, char* argv[]) {
     uint32_t sparseSurfaceReadyPublishScannedLastFrame = 0;
     uint32_t sparseSurfaceReadyPublishPendingLastFrame = 0;
     uint32_t sparseSurfaceReadyPublishOldestAgeLastFrame = 0;
+    // Surface work route (Loop 86): per-frame scheduler decision + last-frame state
+    // for hysteresis and PERF_WAITSPLIT telemetry.
+    bool sparseSurfaceRoutePreferAsyncLastFrame = false;
+    bool sparseSurfaceRouteAsyncSaturatedLastFrame = false;
+    bool sparseSurfaceRoutePublishSaturatedLastFrame = false;
+    uint32_t sparseSurfaceRouteAsyncQueueDepthLastFrame = 0;
+    uint32_t sparseSurfaceRouteAsyncResultDepthLastFrame = 0;
     uint32_t sparseBrushFeedbackLastAppliedFrame = 0;
     std::deque<Simulation::BrickCoord> sparseBrushFeedbackMissingResidentRequestQueue;
     std::unordered_set<Simulation::BrickCoord, Simulation::BrickCoordHash>
@@ -6166,26 +8099,6 @@ int RunSandbox(int argc, char* argv[]) {
             }
             return snapshot;
         };
-    auto applySparseSurfaceReadyPublishPressure =
-        [&](Simulation::SparseRuntimeBudgetInput& input,
-            const SparseSurfaceReadyPublishPressureSnapshot& snapshot) {
-            if (!enableSparseSurfaceReadyPublishQueue ||
-                !enableSparseSurfaceReadyPublishPressure ||
-                snapshot.pending == 0u) {
-                return;
-            }
-            input.hasQueueBacklog = true;
-            input.visibleQueuedBricks =
-                input.visibleQueuedBricks > UINT32_MAX - snapshot.pending
-                    ? UINT32_MAX
-                    : input.visibleQueuedBricks + snapshot.pending;
-            input.pagePublishReadyQueued =
-                input.pagePublishReadyQueued > UINT32_MAX - snapshot.pending
-                    ? UINT32_MAX
-                    : input.pagePublishReadyQueued + snapshot.pending;
-            input.pagePublishMaxReadyFrameLag =
-                std::max(input.pagePublishMaxReadyFrameLag, snapshot.oldestAge);
-        };
     float boundaryTestElapsedSeconds = 0.0f;
     float sparseStressCameraElapsedSeconds = 0.0f;
     glm::vec3 sparseStressCameraOrigin = cameraPos;
@@ -6410,6 +8323,53 @@ int RunSandbox(int argc, char* argv[]) {
             perfLoopTailMsLastFrame =
                 ticksToMs(currentFrameCounter - perfBodyEndCounter);
         }
+        perfFrameBodyMsForRaw = perfFrameBodyMsLastFrame;
+        if (enableRuntimeLog && frameCount > 0u) {
+            const uint64_t rawAlignFrame = frameCount - 1u;
+            const float rawAlignGapMs =
+                std::max(0.0f, lastRawFrameMs - perfFrameBodyMsLastFrame);
+            const float rawAlignKnownAfterBodyMs =
+                perfLoopTailMsLastFrame + perfFrameEndLogMsLastFrame;
+            const float rawAlignGapTailDeltaMs =
+                rawAlignGapMs - rawAlignKnownAfterBodyMs;
+            const bool rawAlignIntervalDue =
+                perfFrameEndLogIntervalOverride &&
+                (rawAlignFrame % static_cast<uint64_t>(perfFrameEndLogInterval) == 0u);
+            if (lastRawFrameMs > 40.0f ||
+                perfFrameBodyMsLastFrame > 40.0f ||
+                rawAlignIntervalDue) {
+                spdlog::info(
+                    "PERF_RAWALIGN frame={} rawMs={:.2f} body={:.2f} gapAligned={:.2f} loopTail={:.2f} frameEndLog={:.2f} knownAfterBody={:.2f} gapTailDelta={:.2f} present={:.2f} fenceWait={:.2f} gaps=postWait/prePhys/preRender/postRender:{:.2f}/{:.2f}/{:.2f}/{:.2f} sparsePost=feedback/cmd/begin/midSnap/plan/upload/publish/midUpload/stats/surfExtract/surfPlan/surfSnap/surfStage/surfEmit:{:.2f}/{:.2f}/{:.2f}/{:.2f}/{:.2f}/{:.2f}/{:.2f}/{:.2f}/{:.2f}/{:.2f}/{:.2f}/{:.2f}/{:.2f}/{:.2f}",
+                    rawAlignFrame,
+                    lastRawFrameMs,
+                    perfFrameBodyMsLastFrame,
+                    rawAlignGapMs,
+                    perfLoopTailMsLastFrame,
+                    perfFrameEndLogMsLastFrame,
+                    rawAlignKnownAfterBodyMs,
+                    rawAlignGapTailDeltaMs,
+                    perfPresentMs,
+                    perfFenceWaitMs,
+                    perfPostWaitGapMs,
+                    perfPrePhysicsGapMs,
+                    perfPreRenderGapMs,
+                    perfPostRenderGapMs,
+                    perfSparsePostFeedbackMs,
+                    perfSparseCommandBeginMs,
+                    perfSparseBeginFrameMs,
+                    perfSparseMidSnapshotMs,
+                    perfSparseUploadPlanMs,
+                    perfSparseBrickUploadMs,
+                    perfSparsePublishMs,
+                    perfSparseMidUploadMs,
+                    perfSparseStatsFlushMs,
+                    perfSparseSurfaceExtractMs,
+                    perfSparseSurfacePlanMs,
+                    perfSparseSurfaceSnapshotMs,
+                    perfSparseSurfaceStageMs,
+                    perfSparseSurfaceEmitMs);
+            }
+        }
         sparseWalkTerrainParityCorrectionsLastFrame = 0;
         sparseWalkTerrainHeightLastFrame = 0.0f;
         sparseWalkCameraAboveTerrainLastFrame = 0.0f;
@@ -6428,7 +8388,17 @@ int RunSandbox(int argc, char* argv[]) {
         perfSparseRequestDiagnosticSeedMs = 0.0f;
         perfSparseRequestMissFeedbackMs = 0.0f;
         perfSparseRequestHiddenExactMs = 0.0f;
+        perfSparseRequestHiddenExactWaterProbeMs = 0.0f;
+        perfSparseRequestHiddenExactGeneralProbeMs = 0.0f;
+        perfSparseRequestHiddenExactCandidatesMs = 0.0f;
+        perfSparseRequestHiddenExactAuditMs = 0.0f;
         perfSparseGenerationPrepMs = 0.0f;
+        perfSparseGenerationLoopsMs = 0.0f;
+        perfSparseGenerationPumpMs = 0.0f;
+        perfSparseGenerationFlushMs = 0.0f;
+        perfSparseGenerationTerrainCriticalGenerated = 0u;
+        perfSparseGenerationHiddenExactGenerated = 0u;
+        perfSparseGenerationHiddenExactTracked = 0u;
         perfSparseClipmapPrepMs = 0.0f;
         perfSparseClipmapInterestMs = 0.0f;
         perfSparseClipmapBudgetMs = 0.0f;
@@ -6855,93 +8825,7 @@ int RunSandbox(int argc, char* argv[]) {
         sparseRuntimePressureClass = Simulation::SparseRuntimePressureClass::Idle;
         sparseProtectedBacklogLastFrame = 0;
         sparseTrimSpeculativeFirstLastFrame = 0;
-        if (sparseBackendRequested && sparseVoxelWorldReady) {
-            const auto& sparseStatsForScheduler = sparseVoxelWorld.GetStats();
-            const auto& sparseGpuStatsForScheduler = sparseGpuResources.GetStats();
-            const uint32_t sparseSchedulerFrameIndex = static_cast<uint32_t>(std::min<uint64_t>(
-                frameCount,
-                static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())));
-            const uint64_t sparseSchedulerCompletedFence =
-                commandQueue ? commandQueue->GetLastCompletedFenceValue() : 0u;
-            const Simulation::SparsePagePublishQueueStats sparsePublishStatsForScheduler =
-                sparsePagePublishQueue.GetStats(
-                    sparseSchedulerFrameIndex,
-                    sparseSchedulerCompletedFence);
-            const SparseSurfaceReadyPublishPressureSnapshot
-                sparseSurfaceReadyPressureForScheduler =
-                    buildSparseSurfaceReadyPublishPressureSnapshot();
-            Simulation::SparseRuntimeBudgetInput sparseBudgetInput;
-            sparseBudgetInput.lastRawFrameMs = lastRawFrameMs;
-            sparseBudgetInput.combinedSchedulerPressureMs = schedulerBudgetPressureMs;
-            sparseBudgetInput.hasQueueBacklog =
-                sparseStatsForScheduler.generationQueuedBricks > 0 ||
-                sparseStatsForScheduler.uploadQueuedBricks > 0 ||
-                !sparsePagePublishQueue.Empty() ||
-                !sparseMissFeedbackPending.empty() ||
-                sparseClipmapTileCache.GetStats().queuedTiles > 0 ||
-                sparseClipmapTileCache.GetStats().queuedVoxelBricks > 0;
-            sparseBudgetInput.uploadRingOverflow =
-                sparseGpuStatsForScheduler.uploadRingOverflowLastFrame ||
-                sparseUploadRingBudgetDefersLastFrame > 0;
-            sparseBudgetInput.stagedBytesLastFrame = sparseGpuStatsForScheduler.stagedBytesLastFrame;
-            sparseBudgetInput.uploadRingBytes = sparseGpuStatsForScheduler.uploadRingBytes;
-            sparseBudgetInput.maxBrickPages = sparseWorldConfig.maxBrickPages;
-            sparseBudgetInput.urgentQueuedBricks =
-                sparseStatsForScheduler.generationQueuedCollisionBricks +
-                sparseStatsForScheduler.generationQueuedEditedBricks +
-                sparseStatsForScheduler.uploadQueuedCollisionBricks +
-                sparseStatsForScheduler.uploadQueuedEditedBricks +
-                sparseStatsForScheduler.surfaceQueuedCollisionBricks +
-                sparseStatsForScheduler.surfaceQueuedEditedBricks;
-            sparseBudgetInput.visibleQueuedBricks =
-                sparseStatsForScheduler.generationQueuedVisibleBricks +
-                sparseStatsForScheduler.uploadQueuedVisibleBricks +
-                sparseStatsForScheduler.surfaceQueuedVisibleBricks;
-            sparseBudgetInput.speculativeQueuedBricks =
-                sparseStatsForScheduler.generationQueuedSpeculativeBricks +
-                sparseStatsForScheduler.uploadQueuedSpeculativeBricks +
-                sparseStatsForScheduler.surfaceQueuedSpeculativeBricks;
-            sparseBudgetInput.surfaceQueuedBricks =
-                sparseStatsForScheduler.surfaceExtractionQueuedBricks;
-            sparseBudgetInput.physicsHotCandidateBricks =
-                sparseStatsForScheduler.physicsHotCandidateBricks;
-            sparseBudgetInput.pagePublishReadyQueued =
-                static_cast<uint32_t>(std::min<size_t>(
-                    sparsePublishStatsForScheduler.ready,
-                    static_cast<size_t>(std::numeric_limits<uint32_t>::max())));
-            sparseBudgetInput.pagePublishWaitingFrame =
-                static_cast<uint32_t>(std::min<size_t>(
-                    sparsePublishStatsForScheduler.waitingFrame,
-                    static_cast<size_t>(std::numeric_limits<uint32_t>::max())));
-            sparseBudgetInput.pagePublishWaitingFence =
-                static_cast<uint32_t>(std::min<size_t>(
-                    sparsePublishStatsForScheduler.waitingFence,
-                    static_cast<size_t>(std::numeric_limits<uint32_t>::max())));
-            sparseBudgetInput.pagePublishEditedQueued =
-                static_cast<uint32_t>(std::min<size_t>(
-                    sparsePublishStatsForScheduler.edited,
-                    static_cast<size_t>(std::numeric_limits<uint32_t>::max())));
-            sparseBudgetInput.pagePublishMaxReadyFrameLag =
-                sparsePublishStatsForScheduler.maxReadyFrameLag;
-            applySparseSurfaceReadyPublishPressure(
-                sparseBudgetInput,
-                sparseSurfaceReadyPressureForScheduler);
-            sparseBudgetInput.visibleMissPressure =
-                sparseResidencyCatchupFramesRemaining > 0 ||
-                computeSparseEffectiveOwnershipPressureLevel() > 0;
-            sparseBudgetInput.ownershipPressureLevel =
-                computeSparseEffectiveOwnershipPressureLevel();
-            const Simulation::SparseRuntimeBudgetDecision sparseBudgetDecision =
-                Simulation::SparseRuntimeBudgetScheduler::Evaluate(sparseBudgetInput);
-            sparseRuntimeBudgetScale = sparseBudgetDecision.scale;
-            sparseProtectedRuntimeBudgetScale = sparseBudgetDecision.protectedScale;
-            sparseBackgroundRuntimeBudgetScale = sparseBudgetDecision.backgroundScale;
-            sparseRuntimePressureClass = sparseBudgetDecision.pressureClass;
-            sparseProtectedBacklogLastFrame = sparseBudgetDecision.hasProtectedBacklog ? 1u : 0u;
-            sparseTrimSpeculativeFirstLastFrame = sparseBudgetDecision.trimSpeculativeFirst ? 1u : 0u;
-        }
-
-        auto evaluateSparseBudgetFromStats =
+        auto buildSparseRuntimeBudgetInputFromStats =
             [&](const Simulation::SparseVoxelWorldStats& sparseStatsForScheduler) {
                 const auto& sparseGpuStatsForScheduler = sparseGpuResources.GetStats();
                 const uint32_t sparseSchedulerFrameIndex = static_cast<uint32_t>(std::min<uint64_t>(
@@ -6956,67 +8840,99 @@ int RunSandbox(int argc, char* argv[]) {
                 const SparseSurfaceReadyPublishPressureSnapshot
                     sparseSurfaceReadyPressureForScheduler =
                         buildSparseSurfaceReadyPublishPressureSnapshot();
-                Simulation::SparseRuntimeBudgetInput sparseBudgetInput;
-                sparseBudgetInput.lastRawFrameMs = lastRawFrameMs;
-                sparseBudgetInput.combinedSchedulerPressureMs = schedulerBudgetPressureMs;
-                sparseBudgetInput.hasQueueBacklog =
-                    sparseStatsForScheduler.generationQueuedBricks > 0 ||
-                    sparseStatsForScheduler.uploadQueuedBricks > 0 ||
-                    !sparsePagePublishQueue.Empty() ||
-                    !sparseMissFeedbackPending.empty() ||
-                    sparseClipmapTileCache.GetStats().queuedTiles > 0 ||
-                    sparseClipmapTileCache.GetStats().queuedVoxelBricks > 0;
-                sparseBudgetInput.uploadRingOverflow =
-                    sparseGpuStatsForScheduler.uploadRingOverflowLastFrame ||
-                    sparseUploadRingBudgetDefersLastFrame > 0;
-                sparseBudgetInput.stagedBytesLastFrame = sparseGpuStatsForScheduler.stagedBytesLastFrame;
-                sparseBudgetInput.uploadRingBytes = sparseGpuStatsForScheduler.uploadRingBytes;
-                sparseBudgetInput.maxBrickPages = sparseWorldConfig.maxBrickPages;
-                sparseBudgetInput.urgentQueuedBricks =
-                    sparseStatsForScheduler.generationQueuedCollisionBricks +
-                    sparseStatsForScheduler.generationQueuedEditedBricks +
-                    sparseStatsForScheduler.uploadQueuedCollisionBricks +
-                    sparseStatsForScheduler.uploadQueuedEditedBricks +
-                    sparseStatsForScheduler.surfaceQueuedCollisionBricks +
-                    sparseStatsForScheduler.surfaceQueuedEditedBricks;
-                sparseBudgetInput.visibleQueuedBricks =
-                    sparseStatsForScheduler.generationQueuedVisibleBricks +
-                    sparseStatsForScheduler.uploadQueuedVisibleBricks +
-                    sparseStatsForScheduler.surfaceQueuedVisibleBricks;
-                sparseBudgetInput.speculativeQueuedBricks =
-                    sparseStatsForScheduler.generationQueuedSpeculativeBricks +
-                    sparseStatsForScheduler.uploadQueuedSpeculativeBricks +
-                    sparseStatsForScheduler.surfaceQueuedSpeculativeBricks;
-                sparseBudgetInput.surfaceQueuedBricks =
-                    sparseStatsForScheduler.surfaceExtractionQueuedBricks;
-                sparseBudgetInput.physicsHotCandidateBricks =
-                    sparseStatsForScheduler.physicsHotCandidateBricks;
-                sparseBudgetInput.pagePublishReadyQueued =
-                    static_cast<uint32_t>(std::min<size_t>(
-                        sparsePublishStatsForScheduler.ready,
-                        static_cast<size_t>(std::numeric_limits<uint32_t>::max())));
-                sparseBudgetInput.pagePublishWaitingFrame =
-                    static_cast<uint32_t>(std::min<size_t>(
-                        sparsePublishStatsForScheduler.waitingFrame,
-                        static_cast<size_t>(std::numeric_limits<uint32_t>::max())));
-                sparseBudgetInput.pagePublishWaitingFence =
-                    static_cast<uint32_t>(std::min<size_t>(
-                        sparsePublishStatsForScheduler.waitingFence,
-                        static_cast<size_t>(std::numeric_limits<uint32_t>::max())));
-                sparseBudgetInput.pagePublishEditedQueued =
-                    static_cast<uint32_t>(std::min<size_t>(
-                        sparsePublishStatsForScheduler.edited,
-                        static_cast<size_t>(std::numeric_limits<uint32_t>::max())));
-                sparseBudgetInput.pagePublishMaxReadyFrameLag =
-                    sparsePublishStatsForScheduler.maxReadyFrameLag;
-                applySparseSurfaceReadyPublishPressure(
-                    sparseBudgetInput,
-                    sparseSurfaceReadyPressureForScheduler);
-                sparseBudgetInput.visibleMissPressure =
-                    sparseResidencyCatchupFramesRemaining > 0 ||
-                    computeSparseEffectiveOwnershipPressureLevel() > 0;
-                sparseBudgetInput.ownershipPressureLevel =
+                const auto sparseClipmapStatsForScheduler = sparseClipmapTileCache.GetStats();
+                const uint32_t effectiveOwnershipPressureLevel =
                     computeSparseEffectiveOwnershipPressureLevel();
+
+                Simulation::SparseRuntimeWorkloadSnapshot snapshot;
+                snapshot.lastRawFrameMs = lastRawFrameMs;
+                snapshot.combinedSchedulerPressureMs = schedulerBudgetPressureMs;
+                snapshot.pagePublishQueueEmpty = sparsePagePublishQueue.Empty();
+                snapshot.missFeedbackPending = !sparseMissFeedbackPending.empty();
+                snapshot.uploadRingOverflowLastFrame =
+                    sparseGpuStatsForScheduler.uploadRingOverflowLastFrame;
+                snapshot.uploadRingBudgetDefersLastFrame =
+                    sparseUploadRingBudgetDefersLastFrame;
+                snapshot.stagedBytesLastFrame =
+                    sparseGpuStatsForScheduler.stagedBytesLastFrame;
+                snapshot.uploadRingBytes = sparseGpuStatsForScheduler.uploadRingBytes;
+                snapshot.maxBrickPages = sparseWorldConfig.maxBrickPages;
+                snapshot.clipmapQueuedHeightTiles = sparseClipmapStatsForScheduler.queuedTiles;
+                snapshot.clipmapQueuedVoxelBricks =
+                    sparseClipmapStatsForScheduler.queuedVoxelBricks;
+                snapshot.generationQueuedBricks =
+                    sparseStatsForScheduler.generationQueuedBricks;
+                snapshot.generationQueuedSpeculativeBricks =
+                    sparseStatsForScheduler.generationQueuedSpeculativeBricks;
+                snapshot.generationQueuedVisibleBricks =
+                    sparseStatsForScheduler.generationQueuedVisibleBricks;
+                snapshot.generationQueuedCollisionBricks =
+                    sparseStatsForScheduler.generationQueuedCollisionBricks;
+                snapshot.generationQueuedEditedBricks =
+                    sparseStatsForScheduler.generationQueuedEditedBricks;
+                snapshot.uploadQueuedBricks =
+                    sparseStatsForScheduler.uploadQueuedBricks;
+                snapshot.uploadQueuedSpeculativeBricks =
+                    sparseStatsForScheduler.uploadQueuedSpeculativeBricks;
+                snapshot.uploadQueuedVisibleBricks =
+                    sparseStatsForScheduler.uploadQueuedVisibleBricks;
+                snapshot.uploadQueuedCollisionBricks =
+                    sparseStatsForScheduler.uploadQueuedCollisionBricks;
+                snapshot.uploadQueuedEditedBricks =
+                    sparseStatsForScheduler.uploadQueuedEditedBricks;
+                snapshot.surfaceQueuedSpeculativeBricks =
+                    sparseStatsForScheduler.surfaceQueuedSpeculativeBricks;
+                snapshot.surfaceQueuedVisibleBricks =
+                    sparseStatsForScheduler.surfaceQueuedVisibleBricks;
+                snapshot.surfaceQueuedCollisionBricks =
+                    sparseStatsForScheduler.surfaceQueuedCollisionBricks;
+                snapshot.surfaceQueuedEditedBricks =
+                    sparseStatsForScheduler.surfaceQueuedEditedBricks;
+                snapshot.surfaceExtractionQueuedBricks =
+                    sparseStatsForScheduler.surfaceExtractionQueuedBricks;
+                snapshot.physicsHotCandidateBricks =
+                    sparseStatsForScheduler.physicsHotCandidateBricks;
+                snapshot.pagePublishReadyQueued =
+                    static_cast<uint64_t>(sparsePublishStatsForScheduler.ready);
+                snapshot.pagePublishWaitingFrame =
+                    static_cast<uint64_t>(sparsePublishStatsForScheduler.waitingFrame);
+                snapshot.pagePublishWaitingFence =
+                    static_cast<uint64_t>(sparsePublishStatsForScheduler.waitingFence);
+                snapshot.pagePublishEditedQueued =
+                    static_cast<uint64_t>(sparsePublishStatsForScheduler.edited);
+                snapshot.pagePublishMaxReadyFrameLag =
+                    sparsePublishStatsForScheduler.maxReadyFrameLag;
+                snapshot.residencyCatchupActive =
+                    sparseResidencyCatchupFramesRemaining > 0;
+                snapshot.ownershipPressureLevel = effectiveOwnershipPressureLevel;
+                snapshot.readySurfacePublish.enabled =
+                    enableSparseSurfaceReadyPublishQueue &&
+                    enableSparseSurfaceReadyPublishPressure;
+                snapshot.readySurfacePublish.pending =
+                    sparseSurfaceReadyPressureForScheduler.pending;
+                snapshot.readySurfacePublish.oldestAge =
+                    sparseSurfaceReadyPressureForScheduler.oldestAge;
+                return Simulation::SparseRuntimeBudgetScheduler::BuildRuntimeBudgetInput(
+                    snapshot);
+            };
+        if (sparseBackendRequested && sparseVoxelWorldReady) {
+            const auto& sparseStatsForScheduler = sparseVoxelWorld.GetStats();
+            const Simulation::SparseRuntimeBudgetInput sparseBudgetInput =
+                buildSparseRuntimeBudgetInputFromStats(sparseStatsForScheduler);
+            const Simulation::SparseRuntimeBudgetDecision sparseBudgetDecision =
+                Simulation::SparseRuntimeBudgetScheduler::Evaluate(sparseBudgetInput);
+            sparseRuntimeBudgetScale = sparseBudgetDecision.scale;
+            sparseProtectedRuntimeBudgetScale = sparseBudgetDecision.protectedScale;
+            sparseBackgroundRuntimeBudgetScale = sparseBudgetDecision.backgroundScale;
+            sparseRuntimePressureClass = sparseBudgetDecision.pressureClass;
+            sparseProtectedBacklogLastFrame = sparseBudgetDecision.hasProtectedBacklog ? 1u : 0u;
+            sparseTrimSpeculativeFirstLastFrame = sparseBudgetDecision.trimSpeculativeFirst ? 1u : 0u;
+        }
+
+        auto evaluateSparseBudgetFromStats =
+            [&](const Simulation::SparseVoxelWorldStats& sparseStatsForScheduler) {
+                const Simulation::SparseRuntimeBudgetInput sparseBudgetInput =
+                    buildSparseRuntimeBudgetInputFromStats(sparseStatsForScheduler);
                 return Simulation::SparseRuntimeBudgetScheduler::Evaluate(sparseBudgetInput);
             };
 
@@ -7098,6 +9014,14 @@ int RunSandbox(int argc, char* argv[]) {
         if (gameplayInputEnabled && inputManager.IsActionPressed(Input::KeyAction::TogglePerspective)) {
             thirdPersonMode = !thirdPersonMode;
             spdlog::info("Perspective: {}", thirdPersonMode ? "third-person" : "first-person");
+        }
+        if (debugSurfaceHandoffPixels && inputManager.IsKeyPressed(SDLK_F8)) {
+            debugSurfaceHandoffOverlayMode =
+                (debugSurfaceHandoffOverlayMode + 1u) % kDebugSurfaceHandoffOverlayModeCount;
+            spdlog::info(
+                "Debug surface handoff overlay: {} (F8 mode {})",
+                debugSurfaceHandoffOverlayLabel(debugSurfaceHandoffOverlayMode),
+                debugSurfaceHandoffOverlayMode);
         }
 
         const auto sparseStartupGateReadiness =
@@ -7329,6 +9253,16 @@ int RunSandbox(int argc, char* argv[]) {
             !sparseStartupPublicRenderHeldThisFrame) {
             sparseStartupPublicRenderGateOpened = true;
             sparseStartupPublicRenderOpenedFrame = frameCount;
+            spdlog::info(
+                "SPARSE_STARTUP_PUBLIC_RENDER_OPEN frame={} reason={} "
+                "minFrame={} maxFrame={} failOpenAtMax={}",
+                frameCount,
+                sparseStartupPublicRenderAllowMaxFrameOpen
+                    ? "max-frame-fail-open"
+                    : "ready",
+                sparseStartupPublicRenderMinFrame,
+                sparseStartupPublicRenderMaxFrame,
+                sparseStartupPublicRenderFailOpenAtMaxFrame ? 1u : 0u);
         }
         // Replay: drive the camera from the recording and disable live input camera
         // movement (mouse-look + WASD are gated by worldInputEnabled below; gravity is
@@ -7463,7 +9397,14 @@ int RunSandbox(int argc, char* argv[]) {
             flightMode = ReadUIntEnv("VENPOD_SPARSE_WALK_TEST_FLY", 0u) != 0u;
             terrainReady = true;
             const float scriptedWalkDt = sparseWalkTestFixedDt > 0.0f ? sparseWalkTestFixedDt : dt;
-            float baseScriptedYaw = cameraYaw + sparseWalkTestYawRate * scriptedWalkDt;
+            const float scriptedWalkYawTime =
+                sparseWalkTestAbsoluteYawFrame
+                    ? static_cast<float>(frameCount + 1u) * sparseWalkTestFixedDt
+                    : scriptedWalkDt;
+            float baseScriptedYaw =
+                sparseWalkTestAbsoluteYawFrame
+                    ? sparseWalkTestInitialYaw + sparseWalkTestYawRate * scriptedWalkYawTime
+                    : cameraYaw + sparseWalkTestYawRate * scriptedWalkDt;
             // Test-only: inject a per-frame alternating yaw JERK to emulate real
             // hand jitter (mouse sensor noise / micro-corrections) so the brush
             // aim-lock can be exercised the way a held human hand exercises it.
@@ -7828,7 +9769,13 @@ int RunSandbox(int argc, char* argv[]) {
             const glm::vec3 sparseAdmissionCameraDelta = cameraPos - lastSparseResidencyCameraWorld;
             const float sparseAdmissionSpeed =
                 dt > 0.001f ? glm::length(sparseAdmissionCameraDelta) / dt : 0.0f;
-            sparseCameraSpeedLastFrame = sparseAdmissionSpeed;
+            const float sparseAdmissionHorizontalSpeed =
+                dt > 0.001f
+                    ? glm::length(glm::vec2(sparseAdmissionCameraDelta.x, sparseAdmissionCameraDelta.z)) / dt
+                    : 0.0f;
+            sparseCameraSpeedLastFrame = sparseTerrainStreamingXzOnlyMotion
+                ? sparseAdmissionHorizontalSpeed
+                : sparseAdmissionSpeed;
             // Hidden-exact STATIONARY QUIESCE (Goal 2 cost-C fix), computed once per frame so
             // both the foreground-repair gate and the wide-raster clean gate use one value.
             // Tandem-traced mechanism: with hidden-exact feedback on, the runtime "clean"
@@ -7874,7 +9821,9 @@ int RunSandbox(int argc, char* argv[]) {
                 sparseStartupPublicRenderGateOpened &&
                 sparseHiddenExactFramesSinceEdit >= sparseHiddenExactEditGraceFrames;
             const bool hiddenExactRuntimeFeedbackActive =
-                enableSparseHiddenExactMissFeedback && !hiddenExactMovingSuppressed;
+                enableSparseHiddenExactMissFeedback &&
+                !hiddenExactStationaryQuiesced &&
+                !hiddenExactMovingSuppressed;
             const bool sparseHiddenExactVisibleDeficitThisFrame =
                 sparseOwnershipMissPctLastRetire > 0u ||
                 sparseOwnershipUnsafeNearMissPctLastRetire > 0u ||
@@ -7927,6 +9876,7 @@ int RunSandbox(int argc, char* argv[]) {
                  sparseOwnershipTerrainPctLastRetire >= sparseOwnershipCatchupTerrainPct);
             const bool sparseHighAltitudeActualUnsafePressure =
                 sparseShaderUnsafeFeedbackUnsafePixelsLastFrame > 0u ||
+                sparseShaderUnsafeFeedbackContractNonReadyLastFrame > 0u ||
                 sparseOwnershipUnsafeNearMissPctLastRetire > 0u;
             const bool sparseTerrainCriticalHighAltitudeLodAllowedThisFrame =
                 !sparseTerrainCriticalAdmissionStartupActive &&
@@ -8033,15 +9983,32 @@ int RunSandbox(int argc, char* argv[]) {
             // trimmed (free ~1441 < 4096) and regenerated forever. When stationary,
             // only treat near-true-exhaustion as free-page pressure so the stable
             // surround is retained and the generation queue drains.
+            // The 256 cap still left ~10 evictions/frame of VISIBLE resident bricks
+            // at a static camera (pool near-full → free-page pressure trims the
+            // surround → it regenerates). When stationary NOTHING new streams, so the
+            // free reserve can go near-zero safely; drop it to stop the residual
+            // carousel. Env-tunable / A/B via VENPOD_SPARSE_STATIONARY_MIN_FREE_PAGES.
+            const uint32_t sparseStationaryMinFreePages =
+                ReadUIntEnv("VENPOD_SPARSE_STATIONARY_MIN_FREE_PAGES", 16u);
             const uint32_t sparseEffectiveMinFreePages = sparseTrimCameraStationary
-                ? std::min(sparseMinFreePages, 256u)
+                ? std::min(sparseMinFreePages, sparseStationaryMinFreePages)
                 : sparseMinFreePages;
             const bool sparsePressureTrimFreePagePressure =
                 sparseVoxelWorld.GetStats().freePages <= sparseEffectiveMinFreePages;
             const bool sparsePressureTrimGenerationPressure =
                 !sparseTrimCameraStationary &&
                 sparseVoxelWorld.GenerationQueueSize() >= sparseSpeculativeBackpressureGenQueue;
+            // FIX (rest-time terrace regeneration): the free-page and generation
+            // pressures above are BOTH gated on !stationary, but miss-feedback
+            // pressure was not — so at a static camera the persistent LOD-edge
+            // false-misses tripped this every frame, trimming (evicting) the stable
+            // resident surround which then regenerated forever (the terrace-edge
+            // "small portions regenerating" bug, user-confirmed via screen capture).
+            // Gate it on !stationary like the others. Env restores the old behavior.
+            const bool sparseTrimStationaryOnMissFeedback =
+                ReadUIntEnv("VENPOD_SPARSE_TRIM_STATIONARY_ON_MISS_FEEDBACK", 0u) != 0u;
             const bool sparsePressureTrimMissFeedbackPressure =
+                (sparseTrimStationaryOnMissFeedback || !sparseTrimCameraStationary) &&
                 !sparseMissFeedbackPending.empty() && !sparsePressureTrimFreePageGuard;
             sparsePressureTrimFreePagePressureLastFrame =
                 sparsePressureTrimFreePagePressure ? 1u : 0u;
@@ -8060,8 +10027,21 @@ int RunSandbox(int argc, char* argv[]) {
                     sparsePressureTrimBudget,
                     sparseResidencyFrame);
                 if (sparseVoxelWorld.GetStats().freePages <= sparseEffectiveMinFreePages ||
-                    (!sparsePressureTrimFreePageGuard && !sparseMissFeedbackPending.empty())) {
-                    sparsePressureTrimLastFrame += sparseTrimSpeculativeFirstLastFrame
+                    ((sparseTrimStationaryOnMissFeedback || !sparseTrimCameraStationary) &&
+                     !sparsePressureTrimFreePageGuard && !sparseMissFeedbackPending.empty())) {
+                    // When STATIONARY, trim ONLY speculative/background resident bricks
+                    // (TrimBackgroundResidentBricks), NEVER TrimResidentBricks (which can
+                    // evict currently-VISIBLE bricks → they get re-requested → regenerated →
+                    // surface re-extracted → the visible terrace regeneration). Not freeing
+                    // enough is harmless at rest (nothing new streams in). This closes the
+                    // residual carousel that feeds mid-voxel surface re-extraction.
+                    // Env VENPOD_SPARSE_TRIM_STATIONARY_VISIBLE=1 restores old (A/B).
+                    const bool sparseTrimStationaryVisible =
+                        ReadUIntEnv("VENPOD_SPARSE_TRIM_STATIONARY_VISIBLE", 0u) != 0u;
+                    const bool sparseTrimBackgroundOnly =
+                        sparseTrimSpeculativeFirstLastFrame ||
+                        (sparseTrimCameraStationary && !sparseTrimStationaryVisible);
+                    sparsePressureTrimLastFrame += sparseTrimBackgroundOnly
                         ? sparseVoxelWorld.TrimBackgroundResidentBricks(
                         sparseCenter,
                         sparseTrimRadiusXz,
@@ -8874,12 +10854,15 @@ int RunSandbox(int argc, char* argv[]) {
                         (frameCount -
                          static_cast<uint64_t>(renderOwnershipStats.renderOwnerFrameLastRetire)) <=
                             static_cast<uint64_t>(sparseShaderUnsafeForegroundRepairMaxOwnerAge);
-                    // High-altitude LOD may legitimately carry a coherent
-                    // public frame. Do not turn ordinary exact-contract
-                    // non-readiness into foreground repair there; that creates
-                    // the same partial exact/coarse fallback mix the LOD path
-                    // is meant to avoid. Only hard unsafe near-miss feedback
-                    // stays render-critical.
+                    // Shader feedback here is from the current public frame,
+                    // not speculative hidden fill. If pixels inside the active
+                    // exact contract fell through to fallback because exact
+                    // bricks are non-ready, that repair is mandatory even when
+                    // broad hidden-exact probing is quiesced or high-altitude
+                    // LOD is otherwise allowed to carry the view.
+                    const bool shaderMissExactContractRepairRequired =
+                        shaderMissForegroundRepairEligible >=
+                        sparseShaderUnsafeForegroundRepairMinNonReady;
                     const bool shaderMissSurfaceFillRepairAllowed =
                         backgroundPassSurfaceFillExactRepairThisFrame &&
                         backgroundPassSurfaceRaymarchFillThisFrame &&
@@ -8889,15 +10872,14 @@ int RunSandbox(int argc, char* argv[]) {
                         (shaderMissIsRenderCritical || shaderMissSurfaceFillRepairAllowed) &&
                         shaderMissForegroundRepairEligible > 0u;
                     const bool shaderMissForegroundRepairAllowedThisFrame =
+                        shaderMissExactContractRepairRequired ||
                         !sparseTerrainCriticalHighAltitudeLodAllowedThisFrame ||
                         shaderMissHighAltitudeFallbackRepairAllowed;
                     const bool shaderMissForegroundRepairActive =
                         enableSparseShaderUnsafeForegroundRepair &&
-                        !hiddenExactStationaryQuiesced &&
-                        !hiddenExactMovingSuppressed &&
                         shaderMissForegroundRepairAllowedThisFrame &&
                         shaderMissFeedbackRecentForRepair &&
-                        shaderMissForegroundRepairEligible >= sparseShaderUnsafeForegroundRepairMinNonReady;
+                        shaderMissExactContractRepairRequired;
                     uint32_t shaderMissForegroundRepairRequested = 0u;
                     uint32_t shaderMissForegroundRepairCapSkips = 0u;
                     for (const ShaderUnsafeMissCoord& sample : shaderMissCoords) {
@@ -9923,6 +11905,7 @@ int RunSandbox(int argc, char* argv[]) {
                 bool hiddenExactStartupRequestSaturated = false;
                 if (hiddenExactProbeThisFrame) {
                     if (hiddenExactWaterProbeThisFrame) {
+                        const uint64_t hiddenExactWaterProbeStartTicks = SDL_GetPerformanceCounter();
                         const float waterJitterX =
                             (hiddenExactStartupProofMode || hiddenExactPostReleaseWarmupActive)
                                 ? ((static_cast<float>(hiddenExactStartupPhase & 3u) + 0.5f) * 0.25f)
@@ -9954,8 +11937,11 @@ int RunSandbox(int argc, char* argv[]) {
                             ++hiddenExactWaterProbeRaysLastFrame;
                             queueHiddenExactWaterForRay(waterRayDir);
                         }
+                        perfSparseRequestHiddenExactWaterProbeMs =
+                            ticksToMs(SDL_GetPerformanceCounter() - hiddenExactWaterProbeStartTicks);
                     }
                     if (hiddenExactGeneralProbeThisFrame) {
+                        const uint64_t hiddenExactGeneralProbeStartTicks = SDL_GetPerformanceCounter();
                         const uint32_t hiddenExactIterations =
                             hiddenExactUseRayBudget ? hiddenExactRayBudgetThisFrame : hiddenExactTotalRayCount;
                         for (uint32_t hiddenExactSequence = 0;
@@ -10079,7 +12065,10 @@ int RunSandbox(int argc, char* argv[]) {
                             break;
                         }
                     }
+                    perfSparseRequestHiddenExactGeneralProbeMs =
+                        ticksToMs(SDL_GetPerformanceCounter() - hiddenExactGeneralProbeStartTicks);
                     }
+                    const uint64_t hiddenExactCandidateRequestStartTicks = SDL_GetPerformanceCounter();
                     std::sort(
                         hiddenExactCandidates.begin(),
                         hiddenExactCandidates.end(),
@@ -10108,6 +12097,8 @@ int RunSandbox(int argc, char* argv[]) {
                         }
                         requestHiddenExactCoord(candidate.coord, candidate.startupProof, candidate.waterSurface);
                     }
+                    perfSparseRequestHiddenExactCandidatesMs =
+                        ticksToMs(SDL_GetPerformanceCounter() - hiddenExactCandidateRequestStartTicks);
                     if (hiddenExactStartupFullSweep) {
                         sparseStartupHiddenExactProofRaysScanned = std::min(
                             hiddenExactTotalRayCount,
@@ -10122,6 +12113,7 @@ int RunSandbox(int argc, char* argv[]) {
                             static_cast<uint64_t>(hiddenExactTotalRayCount));
                     }
                 }
+                const uint64_t hiddenExactAuditStartTicks = SDL_GetPerformanceCounter();
                 uint32_t hiddenExactRenderReady = 0u;
                 uint32_t hiddenExactNotDrawable = 0u;
                 uint32_t hiddenExactStateMissing = 0u;
@@ -10309,6 +12301,8 @@ int RunSandbox(int argc, char* argv[]) {
                         }
                     }
                 }
+                perfSparseRequestHiddenExactAuditMs =
+                    ticksToMs(SDL_GetPerformanceCounter() - hiddenExactAuditStartTicks);
                 sparseHiddenExactMissResidentAfterLastFrame = hiddenExactRenderReady;
                 sparseHiddenExactMissStillMissingLastFrame = hiddenExactNotDrawable;
                 sparseStartupHiddenExactFeedbackLastFrame = startupProofGateAuditActive
@@ -10525,6 +12519,16 @@ int RunSandbox(int argc, char* argv[]) {
                         if (!currentStartupHold) {
                             sparseStartupPublicRenderGateOpened = true;
                             sparseStartupPublicRenderOpenedFrame = frameCount;
+                            spdlog::info(
+                                "SPARSE_STARTUP_PUBLIC_RENDER_OPEN frame={} "
+                                "reason=hidden-exact-ready minFrame={} "
+                                "maxFrame={} failOpenAtMax={}",
+                                frameCount,
+                                sparseStartupPublicRenderMinFrame,
+                                sparseStartupPublicRenderMaxFrame,
+                                sparseStartupPublicRenderFailOpenAtMaxFrame
+                                    ? 1u
+                                    : 0u);
                         }
                     } else {
                         sparseStartupPublicRenderHeldThisFrame = false;
@@ -10543,6 +12547,10 @@ int RunSandbox(int argc, char* argv[]) {
                 const glm::vec3 sparseCameraDelta = cameraPos - lastSparseResidencyCameraWorld;
                 const glm::vec3 sparseCameraVelocity =
                     dt > 0.001f ? sparseCameraDelta / dt : glm::vec3(0.0f);
+                const glm::vec3 sparseTerrainStreamingVelocity =
+                    sparseTerrainStreamingXzOnlyMotion
+                        ? glm::vec3(sparseCameraVelocity.x, 0.0f, sparseCameraVelocity.z)
+                        : sparseCameraVelocity;
                 const bool sparseBrushIntentPending =
                     (brushController.IsPainting() || brushController.IsErasing()) &&
                     buildStrokeState.hasLastBrushWorldPosition;
@@ -11251,9 +13259,9 @@ int RunSandbox(int argc, char* argv[]) {
                     }
 
                     if (sparseFastRequestScaleThisFrame > 1u && sparseRequestBudgetThisFrame.speculative > 0u) {
-                        flightView.originX = cameraPos.x + sparseCameraVelocity.x * 0.35f;
-                        flightView.originY = cameraPos.y + sparseCameraVelocity.y * 0.35f;
-                        flightView.originZ = cameraPos.z + sparseCameraVelocity.z * 0.35f;
+                        flightView.originX = cameraPos.x + sparseTerrainStreamingVelocity.x * 0.35f;
+                        flightView.originY = cameraPos.y + sparseTerrainStreamingVelocity.y * 0.35f;
+                        flightView.originZ = cameraPos.z + sparseTerrainStreamingVelocity.z * 0.35f;
                         flightView.maxDistance += static_cast<float>(sparseRayPrefetchStride * 2u);
                         flightView.maxRequests = std::min<uint32_t>(16u, sparseRequestBudgetThisFrame.speculative);
                         for (const auto& request : sparseRequestPlanner.PlanViewCone(flightView)) {
@@ -11269,9 +13277,9 @@ int RunSandbox(int argc, char* argv[]) {
                 hierarchy.cameraX = cameraPos.x;
                 hierarchy.cameraY = cameraPos.y;
                 hierarchy.cameraZ = cameraPos.z;
-                hierarchy.velocityX = sparseCameraVelocity.x;
-                hierarchy.velocityY = sparseCameraVelocity.y;
-                hierarchy.velocityZ = sparseCameraVelocity.z;
+                hierarchy.velocityX = sparseTerrainStreamingVelocity.x;
+                hierarchy.velocityY = sparseTerrainStreamingVelocity.y;
+                hierarchy.velocityZ = sparseTerrainStreamingVelocity.z;
                 hierarchy.forwardX = cameraForward.x;
                 hierarchy.forwardY = cameraForward.y;
                 hierarchy.forwardZ = cameraForward.z;
@@ -11444,11 +13452,11 @@ int RunSandbox(int argc, char* argv[]) {
                 // signature flips when the predicted footprint would shift a brick,
                 // but does not thrash on micro-jitter.
                 sparseHierarchicalPlanSignatureThisFrame.velBucketX =
-                    static_cast<int32_t>(std::lround(sparseCameraVelocity.x / 8.0f));
+                    static_cast<int32_t>(std::lround(sparseTerrainStreamingVelocity.x / 8.0f));
                 sparseHierarchicalPlanSignatureThisFrame.velBucketY =
-                    static_cast<int32_t>(std::lround(sparseCameraVelocity.y / 8.0f));
+                    static_cast<int32_t>(std::lround(sparseTerrainStreamingVelocity.y / 8.0f));
                 sparseHierarchicalPlanSignatureThisFrame.velBucketZ =
-                    static_cast<int32_t>(std::lround(sparseCameraVelocity.z / 8.0f));
+                    static_cast<int32_t>(std::lround(sparseTerrainStreamingVelocity.z / 8.0f));
                 sparseHierarchicalPlanSignatureThisFrame.predictionBucket =
                     static_cast<int32_t>(std::lround(hierarchy.predictionSeconds * 100.0f));
                 sparseHierarchicalPlanSignatureThisFrame.ownershipPressureLevel =
@@ -12082,8 +14090,17 @@ int RunSandbox(int argc, char* argv[]) {
             // set so the engine recovers after a long flight. Recency-keyed (not the
             // sticky class, not a radius); paused during active editing to avoid churn
             // against edit/stream work (the brief accumulation is shed once editing stops).
+            // SIEGE3: skip the stale trim while the camera is effectively stationary — no
+            // terrain is being flown past, and trimming still-visible terrain by recency is
+            // exactly what regenerates the surface at rest (proven cause->effect). Still trims
+            // while moving to bound the working set. VENPOD_SPARSE_VIEW_FOLLOW_TRIM_WHILE_STATIONARY=1
+            // restores the old always-trim behavior for A/B.
+            const bool sparseViewFollowTrimCameraStationary =
+                sparseCameraSpeedLastFrame <
+                    sparseClipmapPolicy.Config().motionLookaheadMinSpeed;
             if (sparseViewFollowTrimEnabled && sparseViewFollowTrimBudget > 0 &&
-                !brushController.IsPainting() && !brushController.IsErasing()) {
+                !brushController.IsPainting() && !brushController.IsErasing() &&
+                (sparseViewFollowTrimWhileStationary || !sparseViewFollowTrimCameraStationary)) {
                 sparseVoxelWorld.TrimStaleResidentBricks(
                     sparseResidencyFrame,
                     sparseViewFollowTrimStaleFrames,
@@ -12499,6 +14516,13 @@ int RunSandbox(int argc, char* argv[]) {
                 sparseVoxelWorld.FlushStats();
             }
             const uint64_t genSplitEnd = SDL_GetPerformanceCounter();
+            perfSparseGenerationLoopsMs = ticksToMs(genSplitPumpT0 - genLoopsT0);
+            perfSparseGenerationPumpMs = ticksToMs(genSplitFlushT0 - genSplitPumpT0);
+            perfSparseGenerationFlushMs = ticksToMs(genSplitEnd - genSplitFlushT0);
+            perfSparseGenerationTerrainCriticalGenerated = sparseTerrainCriticalProtectedGeneratedLastFrame;
+            perfSparseGenerationHiddenExactGenerated = sparseHiddenExactMissGeneratedLastFrame;
+            perfSparseGenerationHiddenExactTracked =
+                static_cast<uint32_t>(sparseHiddenExactMissTrackedCoords.size());
             // DIAGNOSTIC: genPrep on dip frames is ~17ms with generated=0 and all gen sub-timers
             // zero -> the cost is NOT generation. Split the pump vs the deferred-stats-flush to find
             // where it goes (Codex flagged FlushStats/RefreshStats walking dirty queues).
@@ -12507,12 +14531,12 @@ int RunSandbox(int argc, char* argv[]) {
                 spdlog::info("GENPREP_SPLIT frame={} loopsMs={:.2f} pumpMs={:.2f} flushMs={:.2f} "
                     "terrainCritGen={} hiddenExactGen={} hiddenExactTracked={}",
                     frameCount,
-                    ticksToMs(genSplitPumpT0 - genLoopsT0),
-                    ticksToMs(genSplitFlushT0 - genSplitPumpT0),
-                    ticksToMs(genSplitEnd - genSplitFlushT0),
-                    sparseTerrainCriticalProtectedGeneratedLastFrame,
-                    sparseHiddenExactMissGeneratedLastFrame,
-                    static_cast<uint32_t>(sparseHiddenExactMissTrackedCoords.size()));
+                    perfSparseGenerationLoopsMs,
+                    perfSparseGenerationPumpMs,
+                    perfSparseGenerationFlushMs,
+                    perfSparseGenerationTerrainCriticalGenerated,
+                    perfSparseGenerationHiddenExactGenerated,
+                    perfSparseGenerationHiddenExactTracked);
             }
             if (enableSparseStreamingLaneDiagnostics && enableSparseCpuDetailLog) {
                 const auto& sparseLaneStatsAfterGeneration = sparseVoxelWorld.GetStats();
@@ -12560,7 +14584,58 @@ int RunSandbox(int argc, char* argv[]) {
                 }
             }
             perfSparseGenerationPrepMs = ticksToMs(SDL_GetPerformanceCounter() - perfSparseSectionStart);
+            static const float sparseRequestDetailSpikeMs =
+                std::max(0.0f, ReadFloatEnv("VENPOD_SPARSE_REQUEST_DETAIL_SPIKE_MS", 5.0f));
+            static const float sparseGenPrepDetailSpikeMs =
+                std::max(0.0f, ReadFloatEnv("VENPOD_SPARSE_GENPREP_DETAIL_SPIKE_MS", 0.0f));
+            if (enableRuntimeLog &&
+                sparseRequestDetailSpikeMs > 0.0f &&
+                perfSparseRequestPrepMs >= sparseRequestDetailSpikeMs) {
+                spdlog::info(
+                    "PERF_SPARSE_REQ frame={} reqPrep={:.1f} = terrainCrit={:.1f} hierarchy={:.1f} statsFlush={:.1f} pressureTrim={:.1f} brushRetry={:.1f} ownerFeedback={:.1f} missFeedback={:.1f} hiddenExact={:.1f} hiddenExactSplit=water/general/candidates/audit:{:.2f}/{:.2f}/{:.2f}/{:.2f} || genPrep={:.1f}",
+                    frameCount,
+                    perfSparseRequestPrepMs,
+                    perfSparseRequestTerrainCriticalMs,
+                    perfSparseRequestHierarchyMs,
+                    perfSparseRequestStatsFlushMs,
+                    perfSparseRequestPressureTrimMs,
+                    perfSparseRequestBrushRetryMs,
+                    perfSparseRequestOwnershipFeedbackMs,
+                    perfSparseRequestMissFeedbackMs,
+                    perfSparseRequestHiddenExactMs,
+                    perfSparseRequestHiddenExactWaterProbeMs,
+                    perfSparseRequestHiddenExactGeneralProbeMs,
+                    perfSparseRequestHiddenExactCandidatesMs,
+                    perfSparseRequestHiddenExactAuditMs,
+                    perfSparseGenerationPrepMs);
+            }
+            if (enableRuntimeLog &&
+                sparseGenPrepDetailSpikeMs > 0.0f &&
+                perfSparseGenerationPrepMs >= sparseGenPrepDetailSpikeMs) {
+                const auto& gpStats = sparseVoxelWorld.GetStats();
+                spdlog::info(
+                    "PERF_GENPREP frame={} genPrep={:.1f} = asyncExactApplyMs={:.2f} asyncExactWorkerMs={:.2f} "
+                    "parallelWallMs={:.2f} parallelActive={} parallelBricks={} appliedVisible={} appliedPublicCrit={} "
+                    "split=loops/pump/flush:{:.2f}/{:.2f}/{:.2f} terrainCritGen={} hiddenExactGen={} hiddenExactTracked={}",
+                    frameCount,
+                    perfSparseGenerationPrepMs,
+                    gpStats.asyncExactGenerationApplyMsLastFrame,
+                    gpStats.asyncExactGenerationWorkerMsLastFrame,
+                    gpStats.parallelExactGenerationWallMsLastFrame,
+                    gpStats.parallelExactGenerationActive,
+                    gpStats.parallelExactGenerationBricksLastFrame,
+                    gpStats.asyncExactGenerationAppliedVisibleLaneLastFrame,
+                    gpStats.asyncExactGenerationAppliedPublicCriticalLaneLastFrame,
+                    perfSparseGenerationLoopsMs,
+                    perfSparseGenerationPumpMs,
+                    perfSparseGenerationFlushMs,
+                    perfSparseGenerationTerrainCriticalGenerated,
+                    perfSparseGenerationHiddenExactGenerated,
+                    perfSparseGenerationHiddenExactTracked);
+            }
             perfSparseSectionStart = SDL_GetPerformanceCounter();
+            const bool debugFreezeMidCpuRebuildThisFrame =
+                debugFreezeMidCpuRebuild && frameCount >= debugFreezeMidAfterFrame;
             if (sparseClipmapTileCacheReady && sparseClipmapPolicy.IsEnabled()) {
                 Simulation::SparseClipmapPolicy sparseClipmapFramePolicy = sparseClipmapPolicy;
                 const bool sparseFarSvoCleanHighAltitude =
@@ -12608,10 +14683,14 @@ int RunSandbox(int argc, char* argv[]) {
                     (sparseStressCameraActive && enableSparseMidClipmapStressCameraVelocity)
                     ? sparseAdmissionCameraDelta
                     : (cameraPos - cameraPosBeforeInputMovement);
-                const glm::vec3 sparseClipmapVelocity =
+                const glm::vec3 sparseClipmapVelocityRaw =
                     dt > 0.001f
                         ? sparseClipmapFrameDelta / dt
                         : glm::vec3(0.0f);
+                const glm::vec3 sparseClipmapVelocity =
+                    sparseTerrainStreamingXzOnlyMotion
+                        ? glm::vec3(sparseClipmapVelocityRaw.x, 0.0f, sparseClipmapVelocityRaw.z)
+                        : sparseClipmapVelocityRaw;
                 const float sparseClipmapPredictionSeconds =
                     std::max(0.25f, static_cast<float>(sparsePredictivePrefetchMs) * 0.001f);
                 const uint64_t sparseClipmapInterestStart = SDL_GetPerformanceCounter();
@@ -12622,23 +14701,30 @@ int RunSandbox(int argc, char* argv[]) {
                     sparseFarField.rootMinY,
                     sparseFarField.pageCoverageRatio
                 });
-                sparseClipmapTileCache.UpdateInterest(
-                    cameraPos.x,
-                    cameraPos.y,
-                    cameraPos.z,
-                    sparseResidencyFrame,
-                    sparseClipmapFramePolicy,
-                    cameraForward.x,
-                    cameraForward.y,
-                    cameraForward.z,
-                    sparseClipmapVelocity.x,
-                    sparseClipmapVelocity.y,
-                    sparseClipmapVelocity.z,
-                    sparseClipmapPredictionSeconds);
+                const bool debugFreezeMidClipmapInterestThisFrame =
+                    debugFreezeMidCpuRebuildThisFrame ||
+                    ((debugFreezeMidMovementSystems || debugFreezeMidClipmapInterest) &&
+                     frameCount >= debugFreezeMidAfterFrame);
+                if (!debugFreezeMidClipmapInterestThisFrame) {
+                    sparseClipmapTileCache.UpdateInterest(
+                        cameraPos.x,
+                        cameraPos.y,
+                        cameraPos.z,
+                        sparseResidencyFrame,
+                        sparseClipmapFramePolicy,
+                        cameraForward.x,
+                        cameraForward.y,
+                        cameraForward.z,
+                        sparseClipmapVelocity.x,
+                        sparseClipmapVelocity.y,
+                        sparseClipmapVelocity.z,
+                        sparseClipmapPredictionSeconds);
+                }
                 uint32_t sparseMidClipmapPredictedVisibleQueuedLastFrame = 0;
                 uint32_t sparseMidClipmapPredictedVisibleSamplesRunLastFrame = 0;
                 float sparseMidClipmapPredictedVisibleMsLastFrame = 0.0f;
                 if (enableSparseMidClipmapPredictedVisibleAdmission &&
+                    !debugFreezeMidClipmapInterestThisFrame &&
                     sparseMidClipmapPredictedVisibleAdmissionMaxCoords > 0u &&
                     sparseClipmapFramePolicy.Config().asyncVisibleCriticalGeneration &&
                     (!enableSparseStartupPublicRenderGate || sparseStartupPublicRenderGateOpened) &&
@@ -12817,11 +14903,13 @@ int RunSandbox(int argc, char* argv[]) {
                             sparseOwnershipUnsafeNearMissPctLastRetire);
                     }
                 }
-                // Drain a couple of edit-invalidated mid bricks per frame (budgeted;
-                // a full CPU brick regen is ~2.5ms — inline regeneration of a whole
-                // stroke's bricks was the measured 17ms/frame edit hitch).
+                // Drain edit-invalidated mid bricks per frame (budgeted; bake-aware
+                // default — see sparseMidEditRegenBudget. The CPU path stays at 2:
+                // a full CPU brick regen is ~2.5ms and inline regeneration of a
+                // whole stroke's bricks was the measured 17ms/frame edit hitch).
                 editTelem.propMidRegen =
-                    sparseClipmapTileCache.PumpEditedBrickRegens(sparseClipmapFramePolicy, 2u);
+                    sparseClipmapTileCache.PumpEditedBrickRegens(
+                        sparseClipmapFramePolicy, sparseMidEditRegenBudget);
                 // Drain edited height tiles too: this bumps the height-dirty serial
                 // (coalesced) so the mid-MESH rebuilds and re-applies its edit-
                 // footprint SUPPRESSION (punch-through holes over edits), letting the
@@ -12846,6 +14934,37 @@ int RunSandbox(int argc, char* argv[]) {
                         sparseClipmapTileCache.PumpEditedHeightTileRegens(sparseClipmapFramePolicy, 2u);
                 }
                 editTelem.propRegenUploads = sparseVoxelWorld.PumpRegeneratedEditUploads(3u);
+                // Live stroke window state for the mid-mesh edit suppression: open
+                // while edits are recent (same window as the pre-publish edit
+                // policy). On CLOSE, re-queue every edited height tile so the mesh
+                // rebuilds under the Y-aware rule and heals over air-stroke columns
+                // (the live window suppressed whole columns for live rendering).
+                {
+                    const bool strokeLiveNow =
+                        sparseSurfaceCatchupLastEditFrame != 0ull &&
+                        frameCount <= sparseSurfaceCatchupLastEditFrame +
+                            static_cast<uint64_t>(sparseSurfaceFullCatchupEditIdleFrames);
+                    // Loop 110 oscillator fix: this close-edge heal exists to undo
+                    // the LIVE-WINDOW column suppression — which is default OFF
+                    // (Loop 88). With the feature off, the heal re-queued EVERY
+                    // edited height tile (sinceRevision=0) on each window close,
+                    // and any single physics micro-settle re-opened+re-closed the
+                    // window -> full tile-regen cycle -> drained serial bump ->
+                    // whole-mesh rebuild, repeating indefinitely (the measured
+                    // 20-frame 2-tile rebuild train + ~22k-px visible swaps at a
+                    // static camera). Gate the heal on the feature that needs it.
+                    static const bool sparseMidMeshEditLiveWindowHealEnabled =
+                        ReadUIntEnv("VENPOD_SPARSE_MID_MESH_EDIT_LIVE_WINDOW", 0u) != 0u;
+                    if (sparseMidMeshEditLiveWindowHealEnabled &&
+                        sparseMidMeshEditStrokeLive && !strokeLiveNow &&
+                        sparseEditTriggersMeshRebuild) {
+                        sparseClipmapTileCache.InvalidateEditedHeightTiles(
+                            sparseVoxelWorld.GetEdits(),
+                            sparseClipmapFramePolicy,
+                            0ull);
+                    }
+                    sparseMidMeshEditStrokeLive = strokeLiveNow;
+                }
                 const uint64_t sparseEditRevision = sparseVoxelWorld.GetEdits().RevisionSerial();
                 if (sparseEditRevision != sparseMidClipmapEditRevisionSeen) {
                     const uint32_t invalidatedMidVoxelBricks =
@@ -12881,7 +15000,8 @@ int RunSandbox(int argc, char* argv[]) {
                     sparseOwnershipFarHeightMidMissingPixelsLastRetire != 0u ||
                     sparseOwnershipFarHeightFarPageMissingPixelsLastRetire != 0u ||
                     sparseMidVoxelRenderFeedbackPendingLastFrame != 0u;
-                if (enableSparseMidClipmapParentHeldFeedback &&
+                if (!debugFreezeMidCpuRebuildThisFrame &&
+                    enableSparseMidClipmapParentHeldFeedback &&
                     sparseMidClipmapParentHeldFeedbackActive &&
                     sparseOwnershipLodParentHeldPixelsLastRetire >= sparseMidVoxelParentHeldCatchupPixels) {
                     const uint64_t parentHeldFeedbackStart = SDL_GetPerformanceCounter();
@@ -13073,29 +15193,216 @@ int RunSandbox(int argc, char* argv[]) {
                             hasFirstAccepted ? firstAccepted.z : 0);
                     }
                 }
+                // VIEW COVERAGE REPAIR: march center-screen rays over the CPU
+                // heightfield; any camera-visible terrain brick whose exact
+                // surface was never extracted (not surface-known) is queued for
+                // generation on the repair lane. This closes the black no-owner
+                // voids: those bricks are invisible to every pixel-driven
+                // feedback loop (nothing draws them, so nothing samples them),
+                // so a proactive view-driven probe is the only repair that can
+                // see them. Budgeted + cooldown; VENPOD_DEBUG_VOID_PROBE=1 adds
+                // the verbose per-brick status log.
+                if (!debugFreezeMidCpuRebuildThisFrame &&
+                    ReadUIntEnv("VENPOD_SPARSE_VIEW_COVERAGE_REPAIR", 1u) != 0u &&
+                    enableSparseSurfaceRaster &&
+                    (frameCount %
+                     static_cast<uint64_t>(std::max(
+                         1u,
+                         ReadUIntEnv(
+                             "VENPOD_SPARSE_VIEW_COVERAGE_REPAIR_INTERVAL", 10u)))) == 0ull) {
+                    const bool voidProbeVerbose =
+                        ReadUIntEnv("VENPOD_DEBUG_VOID_PROBE", 0u) != 0u;
+                    const uint32_t viewCoverageMaxRequests = std::max(
+                        1u,
+                        ReadUIntEnv("VENPOD_SPARSE_VIEW_COVERAGE_REPAIR_MAX_REQUESTS", 48u));
+                    static std::unordered_map<
+                        Simulation::BrickCoord, uint64_t, Simulation::BrickCoordHash>
+                        s_viewCoverageRequestedFrame;
+                    const float vcTanHalfFov = std::tan(fov * 0.5f);
+                    const float vcAspect = std::max(0.1f, aspectRatio);
+                    const float probeStart = 16.0f;
+                    const float probeEnd = 1600.0f;
+                    const uint32_t probeSteps = 160u;
+                    const float probeStepT =
+                        (probeEnd - probeStart) / static_cast<float>(probeSteps);
+                    std::unordered_map<
+                        Simulation::BrickCoord, uint32_t, Simulation::BrickCoordHash>
+                        probeStatusByBrick;
+                    uint32_t statusCounts[9] = {};
+                    uint32_t viewCoverageRequested = 0u;
+                    std::string firstBad;
+                    for (uint32_t row = 0u; row < 14u; ++row) {
+                        const float ndcY =
+                            1.0f - ((static_cast<float>(row) + 0.5f) / 14.0f) * 2.0f;
+                        for (uint32_t col = 0u; col < 24u; ++col) {
+                            const float ndcX =
+                                ((static_cast<float>(col) + 0.5f) / 24.0f) * 2.0f - 1.0f;
+                            glm::vec3 probeDir =
+                                cameraForward +
+                                cameraRight * (ndcX * vcTanHalfFov * vcAspect) +
+                                cameraUp * (ndcY * vcTanHalfFov);
+                            const float probeLen = glm::length(probeDir);
+                            if (probeLen <= 0.0001f) {
+                                continue;
+                            }
+                            probeDir /= probeLen;
+                            float previousDelta = std::numeric_limits<float>::max();
+                            bool hadPrevious = false;
+                            for (uint32_t step = 0u; step <= probeSteps; ++step) {
+                                const float t =
+                                    probeStart + probeStepT * static_cast<float>(step);
+                                const glm::vec3 p = cameraPos + probeDir * t;
+                                const float terrainHeight =
+                                    sparseVoxelWorld.GetTerrain().HeightAt(
+                                        static_cast<int32_t>(std::floor(p.x)),
+                                        static_cast<int32_t>(std::floor(p.z)));
+                                const float delta = p.y - terrainHeight;
+                                if ((hadPrevious && previousDelta > 0.0f && delta <= 0.0f) ||
+                                    (!hadPrevious && delta <= 0.0f)) {
+                                    const Simulation::BrickCoord brick{
+                                        static_cast<int32_t>(std::floor(p.x / 16.0f)),
+                                        static_cast<int32_t>(
+                                            std::floor(terrainHeight / 16.0f)),
+                                        static_cast<int32_t>(std::floor(p.z / 16.0f))};
+                                    if (probeStatusByBrick.find(brick) ==
+                                        probeStatusByBrick.end()) {
+                                        const ExactCoverageBrickStatus status =
+                                            CheckExactCoverageBrickReady(
+                                                sparseVoxelWorld.GetSurfaceCache(),
+                                                sparseSurfaceGpuResources,
+                                                brick);
+                                        const uint32_t statusIndex =
+                                            static_cast<uint32_t>(status);
+                                        probeStatusByBrick.emplace(brick, statusIndex);
+                                        if (statusIndex < 9u) {
+                                            ++statusCounts[statusIndex];
+                                        }
+                                        if (status ==
+                                            ExactCoverageBrickStatus::NotSurfaceKnown) {
+                                            // Request the whole visible wall span, not just
+                                            // the heightfield-top brick: at a cliff the ray
+                                            // altitude (p.y) is far below the 2D terrain
+                                            // height, and the visible void is the wall
+                                            // bricks in between. Cap the stack so one probe
+                                            // hit cannot flood the request budget.
+                                            const int32_t stackLow = static_cast<int32_t>(
+                                                std::floor(p.y / 16.0f));
+                                            const int32_t stackHigh = brick.y + 1;
+                                            std::vector<Simulation::BrickCoord> stack;
+                                            stack.reserve(6);
+                                            for (int32_t sy = std::min(stackLow, brick.y);
+                                                 sy <= stackHigh &&
+                                                 stack.size() < 6u;
+                                                 ++sy) {
+                                                stack.push_back({brick.x, sy, brick.z});
+                                            }
+                                            for (const Simulation::BrickCoord& reqCoord :
+                                                 stack) {
+                                                if (viewCoverageRequested >=
+                                                    viewCoverageMaxRequests) {
+                                                    break;
+                                                }
+                                                if (reqCoord.y != brick.y &&
+                                                    CheckExactCoverageBrickReady(
+                                                        sparseVoxelWorld.GetSurfaceCache(),
+                                                        sparseSurfaceGpuResources,
+                                                        reqCoord) !=
+                                                        ExactCoverageBrickStatus::
+                                                            NotSurfaceKnown) {
+                                                    continue;
+                                                }
+                                                auto reqIt =
+                                                    s_viewCoverageRequestedFrame.find(
+                                                        reqCoord);
+                                                const bool cooledDown =
+                                                    reqIt ==
+                                                        s_viewCoverageRequestedFrame.end() ||
+                                                    frameCount > reqIt->second + 300ull;
+                                                if (cooledDown &&
+                                                    requestSparseBrick(
+                                                        reqCoord,
+                                                        false,
+                                                        Simulation::SparseResidencyClass::
+                                                            Visible,
+                                                        false,
+                                                        false,
+                                                        false,
+                                                        false,
+                                                        12000,
+                                                        Simulation::SparseStreamingLane::
+                                                            Cache)) {
+                                                    s_viewCoverageRequestedFrame[reqCoord] =
+                                                        frameCount;
+                                                    ++viewCoverageRequested;
+                                                }
+                                            }
+                                        }
+                                        if (status != ExactCoverageBrickStatus::Ready &&
+                                            voidProbeVerbose &&
+                                            firstBad.size() < 360u) {
+                                            firstBad += fmt::format(
+                                                "({},{},{}):{}; ",
+                                                brick.x, brick.y, brick.z, statusIndex);
+                                        }
+                                    }
+                                    break;
+                                }
+                                previousDelta = delta;
+                                hadPrevious = true;
+                            }
+                        }
+                    }
+                    if (s_viewCoverageRequestedFrame.size() > 4096u) {
+                        for (auto it = s_viewCoverageRequestedFrame.begin();
+                             it != s_viewCoverageRequestedFrame.end();) {
+                            if (frameCount > it->second + 600ull) {
+                                it = s_viewCoverageRequestedFrame.erase(it);
+                            } else {
+                                ++it;
+                            }
+                        }
+                    }
+                    if (enableRuntimeLog) {
+                        spdlog::info(
+                            "VIEW_COVERAGE_REPAIR frame={} bricks={} ready={} notKnown={} "
+                            "cpuNoFaces={} gpuNotPresent={} gpuPayload={} gpuRecord={} "
+                            "gpuDraw={} gpuRange={} gpuFaceMismatch={} requested={} "
+                            "tracked={} bad=[{}]",
+                            frameCount,
+                            static_cast<uint32_t>(probeStatusByBrick.size()),
+                            statusCounts[0], statusCounts[1], statusCounts[2],
+                            statusCounts[3], statusCounts[4], statusCounts[5],
+                            statusCounts[6], statusCounts[7], statusCounts[8],
+                            viewCoverageRequested,
+                            static_cast<uint32_t>(s_viewCoverageRequestedFrame.size()),
+                            firstBad);
+                    }
+                }
                 sparseMidVoxelRenderFeedbackQueuedLastFrame = 0;
                 sparseMidVoxelRenderFeedbackAcceptedLastFrame = 0;
-                const uint32_t maxRenderFeedbackCoordsThisFrame =
-                    ReadUIntEnv("VENPOD_SPARSE_MID_VOXEL_RENDER_FEEDBACK_MAX_COORDS", 256u);
-                for (auto it = sparseMidVoxelRenderFeedbackQueue.begin();
-                     it != sparseMidVoxelRenderFeedbackQueue.end();) {
-                    const Simulation::SparseVoxelClipmapCoord coord = *it;
-                    if (sparseClipmapTileCache.IsVoxelCoordResident(coord)) {
-                        sparseMidVoxelRenderFeedbackSet.erase(coord);
-                        it = sparseMidVoxelRenderFeedbackQueue.erase(it);
-                        continue;
-                    }
-                    if (sparseMidVoxelRenderFeedbackQueuedLastFrame >= maxRenderFeedbackCoordsThisFrame) {
+                if (!debugFreezeMidCpuRebuildThisFrame) {
+                    const uint32_t maxRenderFeedbackCoordsThisFrame =
+                        ReadUIntEnv("VENPOD_SPARSE_MID_VOXEL_RENDER_FEEDBACK_MAX_COORDS", 256u);
+                    for (auto it = sparseMidVoxelRenderFeedbackQueue.begin();
+                         it != sparseMidVoxelRenderFeedbackQueue.end();) {
+                        const Simulation::SparseVoxelClipmapCoord coord = *it;
+                        if (sparseClipmapTileCache.IsVoxelCoordResident(coord)) {
+                            sparseMidVoxelRenderFeedbackSet.erase(coord);
+                            it = sparseMidVoxelRenderFeedbackQueue.erase(it);
+                            continue;
+                        }
+                        if (sparseMidVoxelRenderFeedbackQueuedLastFrame >= maxRenderFeedbackCoordsThisFrame) {
+                            ++it;
+                            continue;
+                        }
+                        ++sparseMidVoxelRenderFeedbackQueuedLastFrame;
+                        if (sparseClipmapTileCache.QueueVoxelRenderFeedbackCoord(
+                                coord,
+                                sparseResidencyFrame)) {
+                            ++sparseMidVoxelRenderFeedbackAcceptedLastFrame;
+                        }
                         ++it;
-                        continue;
                     }
-                    ++sparseMidVoxelRenderFeedbackQueuedLastFrame;
-                    if (sparseClipmapTileCache.QueueVoxelRenderFeedbackCoord(
-                            coord,
-                            sparseResidencyFrame)) {
-                        ++sparseMidVoxelRenderFeedbackAcceptedLastFrame;
-                    }
-                    ++it;
                 }
                 sparseMidVoxelRenderFeedbackPendingLastFrame =
                     static_cast<uint32_t>(
@@ -13707,18 +16014,20 @@ int RunSandbox(int argc, char* argv[]) {
                     sparseClipmapAsyncApplyPolicy =
                         Simulation::SparseClipmapPolicy(sparseClipmapAsyncApplyConfig);
                 }
-                sparseClipmapTileCache.ApplyAsyncNoncriticalVoxelGenerationCompletions(
-                    sparseResidencyFrame,
-                    sparseClipmapAsyncApplyPolicy,
-                    sparseMidClipmapAsyncNoncriticalPublishSafe
-                        ? sparseClipmapAsyncApplyPolicy.Config().asyncNoncriticalGenerationMaxApplyPerFrame
-                        : 0u,
-                    sparseMidClipmapAsyncVisibleCriticalPublishSafe
-                        ? sparseClipmapAsyncApplyPolicy.Config().asyncVisibleCriticalGenerationMaxApplyPerFrame
-                        : 0u,
-                    sparseMidClipmapAsyncVisibleCriticalPublishSafe
-                        ? sparseMidClipmapAsyncVisibleReservationMaxApply
-                        : 0u);
+                if (!debugFreezeMidCpuRebuildThisFrame) {
+                    sparseClipmapTileCache.ApplyAsyncNoncriticalVoxelGenerationCompletions(
+                        sparseResidencyFrame,
+                        sparseClipmapAsyncApplyPolicy,
+                        sparseMidClipmapAsyncNoncriticalPublishSafe
+                            ? sparseClipmapAsyncApplyPolicy.Config().asyncNoncriticalGenerationMaxApplyPerFrame
+                            : 0u,
+                        sparseMidClipmapAsyncVisibleCriticalPublishSafe
+                            ? sparseClipmapAsyncApplyPolicy.Config().asyncVisibleCriticalGenerationMaxApplyPerFrame
+                            : 0u,
+                        sparseMidClipmapAsyncVisibleCriticalPublishSafe
+                            ? sparseMidClipmapAsyncVisibleReservationMaxApply
+                            : 0u);
+                }
                 if (enableSparseStartupPublicRenderMidVoxelVisibleProof &&
                     enableSparseStartupPublicRenderGate &&
                     !sparseStartupPublicRenderGateOpened) {
@@ -13890,8 +16199,17 @@ int RunSandbox(int argc, char* argv[]) {
                                 sparseMidClipmapStatsForBudget.queuedVoxelBricks));
                     }
                 }
-                if (sparseMidClipmapFarHeightCoverageFailure &&
-                    sparseMidVoxelRenderFeedbackPendingLastFrame != 0u) {
+                if (sparseMidVoxelRenderFeedbackPendingLastFrame != 0u) {
+                    // Render feedback = the raymarch REPORTED visible missing mid
+                    // bricks (they queue at the FRONT of the gen queue). Lift the
+                    // pump budget to at least cover them regardless of which
+                    // throttle clamp is active. This was previously gated on
+                    // far-height coverage failure only — but carve-exposed interior
+                    // bricks classify as SKY (coverage stays 1.00, no failure
+                    // trips), so the soft-deficit clamp (12) held while erase voids
+                    // waited: measured budgetMid=12/midVoxelGen=1 in a 51k-px void
+                    // run vs 64/64 in a 5k-px run of the same scenario. The lift is
+                    // bounded by actual pending feedback (typically 1-20).
                     const uint32_t feedbackBudget =
                         ReadUIntEnv("VENPOD_SPARSE_MID_VOXEL_RENDER_FEEDBACK_BUDGET", 128u);
                     sparseMidClipmapCpuBudgetThisFrame = std::max<uint32_t>(
@@ -14168,7 +16486,9 @@ int RunSandbox(int argc, char* argv[]) {
                         sparseOwnershipMissPctLastRetire,
                         sparseOwnershipUnsafeNearMissPctLastRetire);
                 }
-                if (sparseMidClipmapSplitVisiblePumpActive &&
+                if (debugFreezeMidCpuRebuildThisFrame) {
+                    sparseMidClipmapBudgetLastFrame = 0u;
+                } else if (sparseMidClipmapSplitVisiblePumpActive &&
                     sparseMidClipmapProjectedVisibleLaneReady) {
                     const bool sparseMidClipmapVisibleCriticalSyncCatchup =
                         sparseMidClipmapPrepumpMissingVisibleCritical >
@@ -14257,7 +16577,8 @@ int RunSandbox(int argc, char* argv[]) {
                     sparseMidVoxelWorstRingForBudget != UINT32_MAX &&
                     sparseMidClipmapOuterRingTailInnerReady &&
                     sparseOwnershipLodParentHeldPixelsLastRetire == 0u;
-                if (sparseMidClipmapOuterRingTailEligible) {
+                if (!debugFreezeMidCpuRebuildThisFrame &&
+                    sparseMidClipmapOuterRingTailEligible) {
                     const uint32_t sparseMidClipmapOuterRingTailBudgetThisFrame =
                         std::min<uint32_t>(
                             sparseMidVoxelOuterRingTailBudget,
@@ -14279,9 +16600,19 @@ int RunSandbox(int argc, char* argv[]) {
             perfSparseClipmapPrepMs = ticksToMs(SDL_GetPerformanceCounter() - perfSparseSectionStart);
             perfSparseSectionStart = SDL_GetPerformanceCounter();
             const auto& sparseStatsBeforeDistanceTrim = sparseVoxelWorld.GetStats();
+            // The distance trim fires whenever residentBricks >= threshold (always true at
+            // a dense spot). Un-gated on stationary, it evicts VISIBLE resident bricks every
+            // frame → they are re-requested (still interested) → re-resident → above threshold
+            // again → trim → the eviction carousel that regenerates + re-extracts the visible
+            // surface at rest. When STATIONARY the resident set is stable (it already fit
+            // during the approach), so force speculative-only trimming (never TrimResidentBricks).
+            const bool sparseDistanceTrimStationary =
+                sparseCameraSpeedLastFrame <
+                    sparseClipmapPolicy.Config().motionLookaheadMinSpeed &&
+                ReadUIntEnv("VENPOD_SPARSE_TRIM_STATIONARY_VISIBLE", 0u) == 0u;
             if (sparseStatsBeforeDistanceTrim.residentBricks >= sparseTrimStartResident ||
                 sparseStatsBeforeDistanceTrim.freePages <= sparseMinFreePages) {
-                if (sparseTrimSpeculativeFirstLastFrame) {
+                if (sparseTrimSpeculativeFirstLastFrame || sparseDistanceTrimStationary) {
                     sparseVoxelWorld.TrimBackgroundResidentBricks(
                         sparseCenter,
                         sparseTrimRadiusXz,
@@ -14462,37 +16793,72 @@ int RunSandbox(int argc, char* argv[]) {
                 cameraVelocityY <= 0.0f &&
                 (std::abs(cameraPos.x - cameraPosBeforeInputMovement.x) > 0.001f ||
                  std::abs(cameraPos.z - cameraPosBeforeInputMovement.z) > 0.001f)) {
-                const Simulation::SparseCharacterBody supportBody{
-                    cameraPos.x,
-                    cameraPos.y,
-                    cameraPos.z,
+                // CLIFF-EDGE GUARD, grounded-only (Loop 90 traversal fix). This
+                // rule reverts a horizontal move whose target has no support so
+                // walking cannot step off a cliff. It used to apply MID-AIR too
+                // and ZERO the vertical velocity: any horizontal input while
+                // airborne (e.g. after leaving flight) re-froze the fall every
+                // frame -- holding W hovered the player in place, and taps made
+                // descent a slow creep. Guard: only applies when the START
+                // position is itself supported (standing on something), and the
+                // revert never touches vertical velocity.
+                const Simulation::SparseCharacterBody startSupportBody{
+                    cameraPosBeforeInputMovement.x,
+                    cameraPosBeforeInputMovement.y,
+                    cameraPosBeforeInputMovement.z,
                     playerHeight,
                     playerRadius,
                     stepHeight
                 };
-                const float feetY = supportBody.eyeY - supportBody.height;
-                const Simulation::SparseCollisionAabb supportProbe =
+                const float startFeetY = startSupportBody.eyeY - startSupportBody.height;
+                const Simulation::SparseCollisionAabb startSupportProbe =
                     Simulation::MakeSparseCharacterFootprintAabb(
-                        supportBody,
-                        feetY + stepHeight + 0.25f);
-                const Simulation::SparseCollisionSupportResult targetSupport =
+                        startSupportBody,
+                        startFeetY + stepHeight + 0.25f);
+                const Simulation::SparseCollisionSupportResult startSupport =
                     sparseVoxelWorld.FindCollisionSupportBelow(
-                        supportProbe,
-                        std::max(stepHeight + 1.0f, sparseWalkSupportDrop),
+                        startSupportProbe,
+                        stepHeight + 1.0f,
                         enableSparseLiquidWalkSupport);
-                sparseBodyCollisionSampledLastFrame += targetSupport.sampledVoxels;
-                sparseBodyCollisionSolidLastFrame += targetSupport.solidVoxels;
-                sparseBodyCollisionLiquidLastFrame += targetSupport.liquidVoxels;
-                const float previousFeetY = cameraPosBeforeInputMovement.y - playerHeight;
-                const float supportTopY = static_cast<float>(targetSupport.supportY) + 1.0f;
-                const bool dropsTooFar =
-                    targetSupport.found &&
-                    previousFeetY - supportTopY > std::max(stepHeight, sparseWalkMaxSupportDrop);
-                if (!targetSupport.found || dropsTooFar) {
-                    cameraPos.x = cameraPosBeforeInputMovement.x;
-                    cameraPos.z = cameraPosBeforeInputMovement.z;
-                    cameraVelocityY = 0.0f;
-                    sparseBodyCollisionBlockedLastFrame = 1u;
+                sparseBodyCollisionSampledLastFrame += startSupport.sampledVoxels;
+                sparseBodyCollisionSolidLastFrame += startSupport.solidVoxels;
+                sparseBodyCollisionLiquidLastFrame += startSupport.liquidVoxels;
+                const bool startGrounded =
+                    startSupport.found &&
+                    startFeetY - (static_cast<float>(startSupport.supportY) + 1.0f) <=
+                        stepHeight + 0.5f;
+                if (startGrounded) {
+                    const Simulation::SparseCharacterBody supportBody{
+                        cameraPos.x,
+                        cameraPos.y,
+                        cameraPos.z,
+                        playerHeight,
+                        playerRadius,
+                        stepHeight
+                    };
+                    const float feetY = supportBody.eyeY - supportBody.height;
+                    const Simulation::SparseCollisionAabb supportProbe =
+                        Simulation::MakeSparseCharacterFootprintAabb(
+                            supportBody,
+                            feetY + stepHeight + 0.25f);
+                    const Simulation::SparseCollisionSupportResult targetSupport =
+                        sparseVoxelWorld.FindCollisionSupportBelow(
+                            supportProbe,
+                            std::max(stepHeight + 1.0f, sparseWalkSupportDrop),
+                            enableSparseLiquidWalkSupport);
+                    sparseBodyCollisionSampledLastFrame += targetSupport.sampledVoxels;
+                    sparseBodyCollisionSolidLastFrame += targetSupport.solidVoxels;
+                    sparseBodyCollisionLiquidLastFrame += targetSupport.liquidVoxels;
+                    const float previousFeetY = cameraPosBeforeInputMovement.y - playerHeight;
+                    const float supportTopY = static_cast<float>(targetSupport.supportY) + 1.0f;
+                    const bool dropsTooFar =
+                        targetSupport.found &&
+                        previousFeetY - supportTopY > std::max(stepHeight, sparseWalkMaxSupportDrop);
+                    if (!targetSupport.found || dropsTooFar) {
+                        cameraPos.x = cameraPosBeforeInputMovement.x;
+                        cameraPos.z = cameraPosBeforeInputMovement.z;
+                        sparseBodyCollisionBlockedLastFrame = 1u;
+                    }
                 }
             }
 
@@ -14525,9 +16891,26 @@ int RunSandbox(int argc, char* argv[]) {
             if (groundResult.grounded && cameraVelocityY <= 0.0f) {
                 cameraPos.y = groundResult.eyeY;
                 cameraVelocityY = groundResult.verticalVelocity;
-                if (jumpPressed && !flightTogglePressed) {
-                    cameraVelocityY = 20.0f;
-                }
+            }
+            // JUMP FEEL (Loop 91): coyote time + input buffering. Grounding
+            // flickers for a frame or two while running across terrace edges,
+            // which used to EAT jump presses (jump only fired on an exact
+            // grounded frame). A press is remembered briefly and fires as soon
+            // as the player was grounded within the coyote window.
+            sparseJumpCoyoteAgeSeconds += dt;
+            sparseJumpBufferAgeSeconds += dt;
+            if (groundResult.grounded && cameraVelocityY <= 0.0f) {
+                sparseJumpCoyoteAgeSeconds = 0.0f;
+            }
+            if (jumpPressed && !flightTogglePressed) {
+                sparseJumpBufferAgeSeconds = 0.0f;
+            }
+            if (sparseJumpBufferAgeSeconds <= 0.15f &&
+                sparseJumpCoyoteAgeSeconds <= 0.12f &&
+                cameraVelocityY <= 0.5f) {
+                cameraVelocityY = 20.0f;
+                sparseJumpBufferAgeSeconds = 999.0f;
+                sparseJumpCoyoteAgeSeconds = 999.0f;
             }
 
         }
@@ -14651,6 +17034,9 @@ int RunSandbox(int argc, char* argv[]) {
         }
         commandQueue->WaitForFenceValue(ctx.fenceValue);
         perfFenceWaitMs = ticksToMs(SDL_GetPerformanceCounter() - perfPhaseStart);
+        renderer->RetireMidMeshNearestOracle(frameIndex);
+        renderer->RetireTerrainEvidence(frameIndex);
+        sparseMidMeshGpuResources.RetireTopologyReadback(frameIndex);
         if (traceFrameStages && frameCount < kFrameStageTraceLimit) {
             spdlog::info(
                 "FRAME_STAGE {} wait-done {:.2f}ms completedFence={}",
@@ -15504,13 +17890,15 @@ int RunSandbox(int argc, char* argv[]) {
                 sparseSurfaceGpuResources.BeginFrame(
                     frameIndex,
                     commandQueue->GetLastCompletedFenceValue(),
-                    commandQueue->GetNextFenceValue());
+                    commandQueue->GetNextFenceValue(),
+                    frameCount);
             }
             if (sparseMidMeshGpuResources.IsInitialized()) {
                 sparseMidMeshGpuResources.BeginFrame(
                     frameIndex,
                     commandQueue->GetLastCompletedFenceValue(),
-                    commandQueue->GetNextFenceValue());
+                    commandQueue->GetNextFenceValue(),
+                    frameCount);
             }
             if (midMeshGpuExtractResources.IsInitialized()) {
                 midMeshGpuExtractResources.BeginFrame(
@@ -15556,11 +17944,13 @@ int RunSandbox(int argc, char* argv[]) {
                 sparseShaderUnsafeForegroundRepairActiveLastFrame != 0u &&
                 !sparseHiddenExactMissTrackedCoords.empty();
             const bool uploadHeightClipmapPending =
+                !(debugFreezeMidCpuRebuild && frameCount >= debugFreezeMidAfterFrame) &&
                 sparseClipmapTileCacheReady &&
                 sparseClipmapPolicy.IsEnabled() &&
                 sparseClipmapPolicy.Config().heightClipmapEnabled &&
                 sparseClipmapTileCache.HeightDirtySerial() != sparseMidClipmapUploadedHeightSerial;
             const bool uploadVoxelClipmapPending =
+                !(debugFreezeMidCpuRebuild && frameCount >= debugFreezeMidAfterFrame) &&
                 sparseClipmapTileCacheReady &&
                 sparseClipmapPolicy.IsEnabled() &&
                 sparseClipmapTileCache.VoxelDirtySerial() != sparseMidClipmapUploadedVoxelSerial;
@@ -16376,61 +18766,206 @@ int RunSandbox(int argc, char* argv[]) {
                         sparsePagePublishBudgetThisFrame,
                         std::min(sparseHiddenExactMissPostOpenPublishBudget, sparsePagePublishesEligibleThisFrame));
             }
+            // EDIT-WINDOW PUBLISH PRIORITY (Loop 88): during a brush stroke the
+            // frame is busy, the 4ms publish time cap trips after a handful of
+            // publishes, and the time-exceeded path then pops ONLY Edited-class
+            // publishes -- but brush-created bricks stream in as Visible class.
+            // Their READY publishes starved all stroke (measured: ready backlog
+            // grew 157->371 while generation/upload queues stayed empty) and
+            // drained only on release ("nothing appears, then all at once").
+            // While the edit window is open, guarantee a minimum publish count
+            // per frame ahead of the time cap so brush bricks render live.
+            static const uint32_t sparseEditPublishMinPerFrame =
+                ReadUIntEnv("VENPOD_SPARSE_EDIT_PUBLISH_MIN_PER_FRAME", 128u);
             const double sparsePageTablePublishMaxMsThisFrame =
                 sparseHiddenExactStartupPublishOvertime
                     ? std::max(sparsePageTablePublishMaxMs, sparseStartupPageTablePublishMaxMs)
                     : sparseHiddenExactRuntimePublishPriority
                     ? std::max(sparsePageTablePublishMaxMs, 12.0)
+                    : sparseMidMeshEditStrokeLive
+                    ? std::max(sparsePageTablePublishMaxMs, 8.0)
                     : sparsePageTablePublishMaxMs;
             const uint32_t sparsePageTablePublishMinPerFrameThisFrame =
                 sparseHiddenExactStartupPublishOvertime
                     ? std::max(sparsePageTablePublishMinPerFrame, sparseStartupPageTablePublishMinPerFrame)
                     : sparseHiddenExactRuntimePublishPriority
                     ? std::max(sparsePageTablePublishMinPerFrame, std::min(128u, sparseHiddenExactMissPostOpenPublishBudget))
+                    : sparseMidMeshEditStrokeLive
+                    ? std::max(sparsePageTablePublishMinPerFrame, sparseEditPublishMinPerFrame)
                     : sparsePageTablePublishMinPerFrame;
-            uint32_t sparsePageTableSurfaceReadyGateExtractBudgetThisFrame =
-                sparsePageTableSurfaceReadyGateExtractBudget;
-            if (sparseTerrainCriticalPublishOvertime) {
-                sparsePageTableSurfaceReadyGateExtractBudgetThisFrame = std::max(
-                    sparsePageTableSurfaceReadyGateExtractBudgetThisFrame,
-                    sparseTerrainScreenCriticalProtectedSurfaceBudget);
-            }
-            if (sparseHiddenExactStartupPublishOvertime) {
-                sparsePageTableSurfaceReadyGateExtractBudgetThisFrame = std::max(
-                    sparsePageTableSurfaceReadyGateExtractBudgetThisFrame,
-                    sparseStartupPageTableSurfaceReadyGateExtractBudget);
-            } else if (sparseHiddenExactRuntimePublishPriority) {
-                sparsePageTableSurfaceReadyGateExtractBudgetThisFrame = std::max(
-                    sparsePageTableSurfaceReadyGateExtractBudgetThisFrame,
-                    sparseHiddenExactMissPostOpenSurfaceBudget);
-            }
             const bool hiddenExactPostOpenCriticalOnlyForForcedWork =
                 (enableSparseHiddenExactPostOpenRepairLane ||
                  enableSparseHiddenExactDeferProactive) &&
                 enableSparseStartupPublicRenderGate &&
                 sparseStartupPublicRenderGateOpened;
-            if (enableSparsePageTableSurfaceReadyGate &&
-                sparsePageTableSurfaceReadyGateExtractBudgetThisFrame > 0u &&
-                sparsePagePublishesEligibleThisFrame > 0u &&
-                !sparsePagePublishQueue.Empty()) {
-                const bool startupSurfaceCatchup =
-                    enableSparseStartupPublicRenderGate &&
-                    !sparseStartupPublicRenderGateOpened &&
-                    sparseStartupPublicRenderHeldThisFrame;
-                const bool postOpenSurfaceCatchup =
-                    enableSparseStartupPublicRenderGate &&
-                    sparseStartupPublicRenderGateOpened &&
-                    sparseStartupPublicRenderOpenedFrame != std::numeric_limits<uint64_t>::max() &&
-                    frameCount <= sparseStartupPublicRenderOpenedFrame +
-                        static_cast<uint64_t>(sparseHiddenExactMissPostOpenCatchupFrames) &&
-                    sparseHiddenExactRuntimeCleanFrames < sparseHiddenExactMissCleanIdleFrames &&
-                    (!hiddenExactPostOpenCriticalOnlyForForcedWork ||
-                     !sparseHiddenExactMissCriticalCoordsLastFrame.empty());
-                const float prePublishSurfaceMaxMs = startupSurfaceCatchup
-                    ? sparseStartupPrePublishSurfaceExtractionMaxMs
-                    : postOpenSurfaceCatchup
-                    ? sparsePostOpenPrePublishSurfaceExtractionMaxMs
-                    : sparsePrePublishSurfaceExtractionMaxMs;
+            const bool hiddenExactPostOpenCriticalOnlyForSurfaceWork =
+                enableSparseHiddenExactPostOpenRepairLane &&
+                enableSparseStartupPublicRenderGate &&
+                sparseStartupPublicRenderGateOpened;
+            {
+                const uint64_t currentEditRevision =
+                    sparseVoxelWorld.GetEdits().RevisionSerial();
+                if (currentEditRevision != sparseSurfaceCatchupLastEditRevision) {
+                    sparseSurfaceCatchupLastEditRevision = currentEditRevision;
+                    sparseSurfaceCatchupLastEditFrame = frameCount;
+                }
+            }
+            const bool startupSurfaceCatchup =
+                enableSparseStartupPublicRenderGate &&
+                !sparseStartupPublicRenderGateOpened &&
+                sparseStartupPublicRenderHeldThisFrame;
+            const bool postOpenSurfaceCatchup =
+                enableSparseStartupPublicRenderGate &&
+                sparseStartupPublicRenderGateOpened &&
+                sparseStartupPublicRenderOpenedFrame != std::numeric_limits<uint64_t>::max() &&
+                frameCount <= sparseStartupPublicRenderOpenedFrame +
+                    static_cast<uint64_t>(sparseHiddenExactMissPostOpenCatchupFrames) &&
+                sparseHiddenExactRuntimeCleanFrames < sparseHiddenExactMissCleanIdleFrames &&
+                (!hiddenExactPostOpenCriticalOnlyForSurfaceWork ||
+                 !sparseHiddenExactMissCriticalCoordsLastFrame.empty());
+            Simulation::SparsePrePublishSurfaceBudgetInput prePublishSurfaceBudgetInput;
+            prePublishSurfaceBudgetInput.pageTableSurfaceReadyGateEnabled =
+                enableSparsePageTableSurfaceReadyGate;
+            prePublishSurfaceBudgetInput.pagePublishesEligible =
+                sparsePagePublishesEligibleThisFrame;
+            prePublishSurfaceBudgetInput.pagePublishQueueEmpty =
+                sparsePagePublishQueue.Empty();
+            prePublishSurfaceBudgetInput.baseExtractBudget =
+                sparsePageTableSurfaceReadyGateExtractBudget;
+            prePublishSurfaceBudgetInput.terrainCriticalExtractBudget =
+                sparseTerrainScreenCriticalProtectedSurfaceBudget;
+            prePublishSurfaceBudgetInput.startupExtractBudget =
+                sparseStartupPageTableSurfaceReadyGateExtractBudget;
+            prePublishSurfaceBudgetInput.postOpenExtractBudget =
+                sparseHiddenExactMissPostOpenSurfaceBudget;
+            prePublishSurfaceBudgetInput.baseHiddenCriticalBudget =
+                sparseHiddenExactMissSurfaceBudget;
+            prePublishSurfaceBudgetInput.startupHiddenCriticalBudget =
+                sparseStartupHiddenExactMissSurfaceBudget;
+            prePublishSurfaceBudgetInput.postOpenHiddenCriticalBudget =
+                sparseHiddenExactMissPostOpenSurfaceBudget;
+            prePublishSurfaceBudgetInput.hiddenTrackedBudget =
+                sparsePrePublishHiddenTrackedSurfaceBudget;
+            prePublishSurfaceBudgetInput.generalBudget =
+                sparsePrePublishGeneralSurfaceBudget;
+            prePublishSurfaceBudgetInput.editGeneralBudget =
+                sparsePrePublishEditGeneralSurfaceBudget;
+            prePublishSurfaceBudgetInput.baseMaxMs =
+                sparsePrePublishSurfaceExtractionMaxMs;
+            prePublishSurfaceBudgetInput.startupMaxMs =
+                sparseStartupPrePublishSurfaceExtractionMaxMs;
+            prePublishSurfaceBudgetInput.postOpenMaxMs =
+                sparsePostOpenPrePublishSurfaceExtractionMaxMs;
+            prePublishSurfaceBudgetInput.frameIndex = frameCount;
+            prePublishSurfaceBudgetInput.lastEditFrame =
+                sparseSurfaceCatchupLastEditFrame;
+            prePublishSurfaceBudgetInput.editIdleFrames =
+                sparseSurfaceFullCatchupEditIdleFrames;
+            prePublishSurfaceBudgetInput.postEditGeneralSpillFrames =
+                sparsePrePublishPostEditGeneralSpillFrames;
+            prePublishSurfaceBudgetInput.postEditGeneralBudget =
+                sparsePrePublishPostEditGeneralSurfaceBudget;
+            prePublishSurfaceBudgetInput.postEditGeneralSpillPressureMs =
+                sparsePrePublishPostEditGeneralSpillPressureMs;
+            prePublishSurfaceBudgetInput.lastRawFrameMs = lastRawFrameMs;
+            prePublishSurfaceBudgetInput.combinedSchedulerPressureMs =
+                schedulerBudgetPressureMs;
+            prePublishSurfaceBudgetInput.sameFrameClipmapPrepMs =
+                perfSparseClipmapPrepMs;
+            prePublishSurfaceBudgetInput.stackedWorkClipmapPrepThresholdMs =
+                sparsePrePublishStackedClipmapPrepThresholdMs;
+            prePublishSurfaceBudgetInput.stackedWorkGeneralBudget =
+                sparsePrePublishStackedGeneralSurfaceBudget;
+            prePublishSurfaceBudgetInput.terrainCriticalPublishOvertime =
+                sparseTerrainCriticalPublishOvertime;
+            prePublishSurfaceBudgetInput.hiddenExactStartupPublishOvertime =
+                sparseHiddenExactStartupPublishOvertime;
+            prePublishSurfaceBudgetInput.hiddenExactRuntimePublishPriority =
+                sparseHiddenExactRuntimePublishPriority;
+            prePublishSurfaceBudgetInput.startupSurfaceCatchup =
+                startupSurfaceCatchup;
+            prePublishSurfaceBudgetInput.postOpenSurfaceCatchup =
+                postOpenSurfaceCatchup;
+            const Simulation::SparsePrePublishSurfaceBudgetDecision
+                prePublishSurfaceBudgetDecision =
+                    Simulation::SparseRuntimeBudgetScheduler::BuildPrePublishSurfaceBudget(
+                        prePublishSurfaceBudgetInput);
+            bool sparsePrePublishGeneralSurfaceBudgetHitThisFrame =
+                prePublishSurfaceBudgetDecision.skipGeneralSurfaceStage;
+            // Loop 88 diagnosis: the pre-publish gate went dark during strokes.
+            // Log the decision every 30 frames while the edit window is open.
+            if (enableRuntimeLog && sparseMidMeshEditStrokeLive && (frameCount % 30u) == 0u) {
+                spdlog::info(
+                    "PERF_SPARSE_PRE_PUBLISH_EDIT frame={} enabled={} editActive={} total={} general={} genCrit={} genNonCrit={} hiddenCrit={} maxMs={:.2f} eligible={} queueEmpty={} gateOn={} stackedCap={} skipStage={}",
+                    frameCount,
+                    prePublishSurfaceBudgetDecision.enabled ? 1 : 0,
+                    prePublishSurfaceBudgetDecision.editActive ? 1 : 0,
+                    prePublishSurfaceBudgetDecision.totalBudget,
+                    prePublishSurfaceBudgetDecision.generalBudget,
+                    prePublishSurfaceBudgetDecision.generalCriticalBudget,
+                    prePublishSurfaceBudgetDecision.generalNonCriticalBudget,
+                    prePublishSurfaceBudgetDecision.hiddenCriticalBudget,
+                    prePublishSurfaceBudgetDecision.maxMs,
+                    prePublishSurfaceBudgetInput.pagePublishesEligible,
+                    prePublishSurfaceBudgetInput.pagePublishQueueEmpty ? 1 : 0,
+                    prePublishSurfaceBudgetInput.pageTableSurfaceReadyGateEnabled ? 1 : 0,
+                    prePublishSurfaceBudgetDecision.stackedWorkGeneralCapActive ? 1 : 0,
+                    prePublishSurfaceBudgetDecision.skipGeneralSurfaceStage ? 1 : 0);
+            }
+            // Surface work route (Loop 86): decide once per frame whether general
+            // surface catch-up prefers async enqueue over the blocking fork-join
+            // batch. Applies to the pre-publish general pumps AND the later surface
+            // stage (both consult the world flag). Ownership-critical work is exempt
+            // inside the world pumps.
+            {
+                Simulation::SparseSurfaceWorkRouteInput surfaceWorkRouteInput{};
+                surfaceWorkRouteInput.routingEnabled = sparseSurfaceRouteGeneralAsync;
+                surfaceWorkRouteInput.asyncExtractionEnabled =
+                    sparseWorldConfig.asyncSurfaceExtraction;
+                surfaceWorkRouteInput.editActive =
+                    prePublishSurfaceBudgetDecision.editActive;
+                surfaceWorkRouteInput.asyncPerCoordEditGate =
+                    sparseWorldConfig.asyncSurfaceExtractionPerCoordEditGate;
+                surfaceWorkRouteInput.previousRouteGeneralToAsync =
+                    sparseSurfaceRoutePreferAsyncLastFrame;
+                const auto& surfaceRouteStats = sparseVoxelWorld.GetStats();
+                surfaceWorkRouteInput.asyncQueueDepth =
+                    surfaceRouteStats.asyncSurfaceExtractionQueueDepth;
+                surfaceWorkRouteInput.asyncResultDepth =
+                    surfaceRouteStats.asyncSurfaceExtractionResultDepth;
+                surfaceWorkRouteInput.asyncBacklogLimit =
+                    sparseSurfaceRouteAsyncBacklogLimit;
+                surfaceWorkRouteInput.surfaceReadyPublishPending =
+                    sparseSurfaceReadyPublishPendingLastFrame;
+                surfaceWorkRouteInput.surfaceReadyPublishOldestAge =
+                    sparseSurfaceReadyPublishOldestAgeLastFrame;
+                surfaceWorkRouteInput.surfaceReadyPublishPendingLimit =
+                    sparseSurfaceRoutePublishPendingLimit;
+                surfaceWorkRouteInput.surfaceReadyPublishOldestAgeLimit =
+                    sparseSurfaceRoutePublishAgeLimit;
+                surfaceWorkRouteInput.pagePublishBacklog =
+                    static_cast<uint64_t>(sparsePagePublishQueue.Size());
+                surfaceWorkRouteInput.pagePublishBacklogLimit =
+                    sparseSurfaceRoutePagePublishLimit;
+                const Simulation::SparseSurfaceWorkRouteDecision surfaceWorkRouteDecision =
+                    Simulation::SparseRuntimeBudgetScheduler::BuildSurfaceWorkRoute(
+                        surfaceWorkRouteInput);
+                sparseSurfaceRoutePreferAsyncLastFrame =
+                    surfaceWorkRouteDecision.routeGeneralToAsync;
+                sparseSurfaceRouteAsyncSaturatedLastFrame =
+                    surfaceWorkRouteDecision.asyncBacklogSaturated;
+                sparseSurfaceRoutePublishSaturatedLastFrame =
+                    surfaceWorkRouteDecision.publishBacklogSaturated;
+                sparseSurfaceRouteAsyncQueueDepthLastFrame =
+                    surfaceWorkRouteInput.asyncQueueDepth;
+                sparseSurfaceRouteAsyncResultDepthLastFrame =
+                    surfaceWorkRouteInput.asyncResultDepth;
+                sparseVoxelWorld.SetSurfaceWorkRoutePreferAsync(
+                    surfaceWorkRouteDecision.routeGeneralToAsync);
+            }
+            if (prePublishSurfaceBudgetDecision.enabled) {
+                const float prePublishSurfaceMaxMs =
+                    prePublishSurfaceBudgetDecision.maxMs;
                 const bool prePublishSurfaceTimeLimited = prePublishSurfaceMaxMs > 0.0f;
                 const uint64_t prePublishSurfaceStart = SDL_GetPerformanceCounter();
                 const auto prePublishSurfaceElapsedMs = [&]() {
@@ -16441,12 +18976,22 @@ int RunSandbox(int argc, char* argv[]) {
                         prePublishSurfaceElapsedMs() >= prePublishSurfaceMaxMs;
                 };
                 const uint32_t prePublishSurfaceBudget =
-                    sparsePageTableSurfaceReadyGateExtractBudgetThisFrame;
+                    prePublishSurfaceBudgetDecision.totalBudget;
                 uint32_t prePublishSurfaceExtracted = 0;
                 uint32_t prePublishSurfaceTerrainCriticalExtracted = 0;
                 uint32_t prePublishSurfaceHiddenCriticalExtracted = 0;
                 uint32_t prePublishSurfaceHiddenTrackedExtracted = 0;
                 uint32_t prePublishSurfaceGeneralExtracted = 0;
+                uint32_t prePublishSurfaceGeneralOwnershipCriticalExtracted = 0;
+                uint32_t prePublishSurfaceGeneralOwnershipNonCriticalExtracted = 0;
+                uint32_t prePublishSurfaceGeneralEditedExtracted = 0;
+                uint32_t prePublishSurfaceGeneralCollisionExtracted = 0;
+                uint32_t prePublishSurfaceGeneralVisibleExtracted = 0;
+                uint32_t prePublishSurfaceGeneralSpeculativeExtracted = 0;
+                uint32_t prePublishSurfaceGeneralTimedExtracted = 0;
+                uint32_t prePublishSurfaceGeneralBudget = 0;
+                uint32_t prePublishSurfaceHiddenCriticalBudget = 0;
+                uint32_t prePublishSurfaceHiddenTrackedBudget = 0;
                 auto pumpPrePublishSurfaceCoord = [&](const Simulation::BrickCoord& coord) {
                     if (prePublishSurfaceExtracted >= prePublishSurfaceBudget ||
                         prePublishSurfaceTimeExpired() ||
@@ -16460,14 +19005,19 @@ int RunSandbox(int argc, char* argv[]) {
                     }
                     return false;
                 };
-                auto pumpPrePublishSurfaceCoords = [&](const std::vector<Simulation::BrickCoord>& coords) {
+                auto pumpPrePublishSurfaceCoords = [&](
+                    const std::vector<Simulation::BrickCoord>& coords,
+                    uint32_t coordBudget) {
                     if (prePublishSurfaceExtracted >= prePublishSurfaceBudget ||
                         prePublishSurfaceTimeExpired() ||
-                        coords.empty()) {
+                        coords.empty() ||
+                        coordBudget == 0u) {
                         return 0u;
                     }
                     const uint32_t remainingBudget =
-                        prePublishSurfaceBudget - prePublishSurfaceExtracted;
+                        std::min(
+                            prePublishSurfaceBudget - prePublishSurfaceExtracted,
+                            coordBudget);
                     const uint32_t extracted =
                         sparseVoxelWorld.PumpSurfaceExtractionForCoords(coords, remainingBudget);
                     prePublishSurfaceExtracted += extracted;
@@ -16480,23 +19030,35 @@ int RunSandbox(int argc, char* argv[]) {
                     sparseTerrainCriticalActiveLastFrame != 0u &&
                     !sparseTerrainCriticalCoordsLastFrame.empty()) {
                     const uint32_t terrainExtracted =
-                        pumpPrePublishSurfaceCoords(sparseTerrainCriticalCoordsLastFrame);
+                        pumpPrePublishSurfaceCoords(
+                            sparseTerrainCriticalCoordsLastFrame,
+                            prePublishSurfaceBudget);
                     prePublishSurfaceTerrainCriticalExtracted += terrainExtracted;
                     perfSparseTerrainCriticalPrePublishSurfaceExtracted += terrainExtracted;
                     sparseTerrainCriticalProtectedSurfacedLastFrame += terrainExtracted;
                 }
                 if (enableSparseHiddenExactMissFeedback &&
                     !sparseHiddenExactMissCriticalCoordsLastFrame.empty()) {
+                    const uint32_t hiddenCriticalSurfaceBudgetThisFrame =
+                        prePublishSurfaceBudgetDecision.hiddenCriticalBudget;
+                    prePublishSurfaceHiddenCriticalBudget =
+                        hiddenCriticalSurfaceBudgetThisFrame;
                     prePublishSurfaceHiddenCriticalExtracted +=
-                        pumpPrePublishSurfaceCoords(sparseHiddenExactMissCriticalCoordsLastFrame);
+                        pumpPrePublishSurfaceCoords(
+                            sparseHiddenExactMissCriticalCoordsLastFrame,
+                            hiddenCriticalSurfaceBudgetThisFrame);
                 }
                 const bool hiddenExactPostOpenRepairLaneCriticalOnlyForPrePublish =
-                    hiddenExactPostOpenCriticalOnlyForForcedWork;
+                    hiddenExactPostOpenCriticalOnlyForSurfaceWork;
                 if (enableSparseHiddenExactMissFeedback &&
                     prePublishSurfaceExtracted < prePublishSurfaceBudget &&
                     !prePublishSurfaceTimeExpired() &&
+                    prePublishSurfaceBudgetDecision.hiddenTrackedBudget > 0u &&
                     !hiddenExactPostOpenRepairLaneCriticalOnlyForPrePublish &&
                     !sparseHiddenExactMissTrackedCoords.empty()) {
+                    prePublishSurfaceHiddenTrackedBudget = std::min(
+                        prePublishSurfaceBudget - prePublishSurfaceExtracted,
+                        prePublishSurfaceBudgetDecision.hiddenTrackedBudget);
                     const bool budgetHiddenTrackedScan =
                         enableSparseHiddenExactTrackedScanBudget &&
                         (!enableSparseStartupPublicRenderGate || sparseStartupPublicRenderGateOpened) &&
@@ -16521,6 +19083,7 @@ int RunSandbox(int argc, char* argv[]) {
                             ++prePublishSurfaceHiddenTrackedExtracted;
                         }
                         if (prePublishSurfaceExtracted >= prePublishSurfaceBudget ||
+                            prePublishSurfaceHiddenTrackedExtracted >= prePublishSurfaceHiddenTrackedBudget ||
                             prePublishSurfaceTimeExpired()) {
                             ++scanned;
                             break;
@@ -16535,14 +19098,20 @@ int RunSandbox(int argc, char* argv[]) {
                 }
                 if (prePublishSurfaceExtracted < prePublishSurfaceBudget &&
                     !prePublishSurfaceTimeExpired()) {
+                    prePublishSurfaceGeneralBudget = std::min(
+                        prePublishSurfaceBudget - prePublishSurfaceExtracted,
+                        prePublishSurfaceBudgetDecision.generalBudget);
+                }
+                if (prePublishSurfaceGeneralBudget > 0u &&
+                    !prePublishSurfaceTimeExpired()) {
                     const double remainingMs = prePublishSurfaceTimeLimited
                         ? std::max(0.0, static_cast<double>(prePublishSurfaceMaxMs) -
                             static_cast<double>(prePublishSurfaceElapsedMs()))
                         : 0.0;
                     uint32_t generalExtracted = 0;
-                    if (sparseOwnershipStageBudgetsActiveThisFrame) {
-                        uint32_t remainingBudget =
-                            prePublishSurfaceBudget - prePublishSurfaceExtracted;
+                    if (sparseOwnershipStageBudgetsActiveThisFrame ||
+                        prePublishSurfaceBudgetDecision.splitGeneralByOwnership) {
+                        uint32_t remainingBudget = prePublishSurfaceGeneralBudget;
                         const auto pumpPrePublishSurfaceOwnership = [&](
                             bool ownershipCritical,
                             uint32_t ownershipBudget) {
@@ -16565,23 +19134,36 @@ int RunSandbox(int argc, char* argv[]) {
                             remainingBudget -= std::min(remainingBudget, extracted);
                             return extracted;
                         };
+                        const uint32_t criticalBudget =
+                            prePublishSurfaceBudgetDecision.splitGeneralByOwnership
+                                ? std::min(
+                                    remainingBudget,
+                                    prePublishSurfaceBudgetDecision.generalCriticalBudget)
+                                : remainingBudget;
                         const uint32_t criticalExtracted = pumpPrePublishSurfaceOwnership(
                             true,
-                            remainingBudget);
+                            criticalBudget);
                         const uint32_t nonCriticalBudget =
-                            std::min(
-                                remainingBudget,
-                                sparseOwnershipStageSurfaceNonCriticalBudgetThisFrame);
+                            prePublishSurfaceBudgetDecision.splitGeneralByOwnership
+                                ? std::min(
+                                    remainingBudget,
+                                    prePublishSurfaceBudgetDecision.generalNonCriticalBudget)
+                                : std::min(
+                                    remainingBudget,
+                                    sparseOwnershipStageSurfaceNonCriticalBudgetThisFrame);
                         const uint32_t nonCriticalExtracted = pumpPrePublishSurfaceOwnership(
                             false,
                             nonCriticalBudget);
-                        sparseOwnershipStagePrePublishSurfaceCriticalLastFrame += criticalExtracted;
-                        sparseOwnershipStagePrePublishSurfaceNonCriticalBudgetLastFrame += nonCriticalBudget;
-                        sparseOwnershipStagePrePublishSurfaceNonCriticalLastFrame += nonCriticalExtracted;
+                        if (sparseOwnershipStageBudgetsActiveThisFrame) {
+                            sparseOwnershipStagePrePublishSurfaceCriticalLastFrame += criticalExtracted;
+                            sparseOwnershipStagePrePublishSurfaceNonCriticalBudgetLastFrame += nonCriticalBudget;
+                            sparseOwnershipStagePrePublishSurfaceNonCriticalLastFrame += nonCriticalExtracted;
+                        }
+                        prePublishSurfaceGeneralOwnershipCriticalExtracted = criticalExtracted;
+                        prePublishSurfaceGeneralOwnershipNonCriticalExtracted = nonCriticalExtracted;
                         generalExtracted = criticalExtracted + nonCriticalExtracted;
                     } else if (sparsePrefetchStageBudgetsActiveThisFrame) {
-                        uint32_t remainingBudget =
-                            prePublishSurfaceBudget - prePublishSurfaceExtracted;
+                        uint32_t remainingBudget = prePublishSurfaceGeneralBudget;
                         const auto pumpPrePublishSurfaceClass = [&](
                             Simulation::SparseResidencyClass residencyClass,
                             uint32_t classBudget) {
@@ -16623,20 +19205,41 @@ int RunSandbox(int argc, char* argv[]) {
                         sparseStageBudgetPrePublishSurfaceCriticalLastFrame += criticalExtracted;
                         sparseStageBudgetPrePublishSurfaceSpeculativeBudgetLastFrame += speculativeBudget;
                         sparseStageBudgetPrePublishSurfaceSpeculativeLastFrame += speculativeExtracted;
+                        prePublishSurfaceGeneralEditedExtracted = editedExtracted;
+                        prePublishSurfaceGeneralCollisionExtracted = collisionExtracted;
+                        prePublishSurfaceGeneralVisibleExtracted = visibleExtracted;
+                        prePublishSurfaceGeneralSpeculativeExtracted = speculativeExtracted;
                         generalExtracted = criticalExtracted + speculativeExtracted;
                     } else {
+                        Simulation::SparseSurfaceExtractionClassCounts timedClassCounts;
                         generalExtracted =
                             sparseVoxelWorld.PumpSurfaceExtractionAroundTimed(
-                                prePublishSurfaceBudget - prePublishSurfaceExtracted,
+                                prePublishSurfaceGeneralBudget,
                                 sparseUploadFocus,
                                 static_cast<uint32_t>(frameCount),
-                                remainingMs);
+                                remainingMs,
+                                &timedClassCounts);
+                        prePublishSurfaceGeneralEditedExtracted = timedClassCounts.edited;
+                        prePublishSurfaceGeneralCollisionExtracted = timedClassCounts.collision;
+                        prePublishSurfaceGeneralVisibleExtracted = timedClassCounts.visible;
+                        prePublishSurfaceGeneralSpeculativeExtracted = timedClassCounts.speculative;
+                        prePublishSurfaceGeneralTimedExtracted = generalExtracted;
                     }
                     prePublishSurfaceExtracted += generalExtracted;
                     prePublishSurfaceGeneralExtracted += generalExtracted;
                     sparsePageTableSurfaceGateExtractsLastFrame += generalExtracted;
+                    if (prePublishSurfaceBudgetDecision.generalBudget !=
+                            std::numeric_limits<uint32_t>::max() &&
+                        prePublishSurfaceGeneralBudget > 0u &&
+                        generalExtracted >= prePublishSurfaceGeneralBudget) {
+                        sparsePrePublishGeneralSurfaceBudgetHitThisFrame = true;
+                    }
+                    if (prePublishSurfaceExtracted >= prePublishSurfaceBudget) {
+                        sparsePrePublishGeneralSurfaceBudgetHitThisFrame = true;
+                    }
                 }
                 sparseVoxelWorld.SetStatsRefreshDeferred(false);
+                const auto& prePublishSurfaceStats = sparseVoxelWorld.GetStats();
                 const float prePublishSurfaceElapsedMsFinal =
                     static_cast<float>(prePublishSurfaceElapsedMs());
                 perfSparseSurfaceExtractMs += prePublishSurfaceElapsedMsFinal;
@@ -16644,7 +19247,7 @@ int RunSandbox(int argc, char* argv[]) {
                 if (prePublishSurfaceExtracted != 0u &&
                     (startupSurfaceCatchup || postOpenSurfaceCatchup)) {
                     spdlog::info(
-                        "PERF_SPARSE_PRE_PUBLISH_SURFACE frame={} extracted={} terrainCritical={} hiddenCritical={} hiddenTracked={} general={} budget={} elapsedMs={:.2f} maxMs={} startup={} postOpen={} openedFrame={} catchupFrames={} queuedPublishes={}",
+                        "PERF_SPARSE_PRE_PUBLISH_SURFACE frame={} extracted={} terrainCritical={} hiddenCritical={} hiddenTracked={} general={} budget={} elapsedMs={:.2f} maxMs={} startup={} postOpen={} openedFrame={} catchupFrames={} queuedPublishes={} generalBudget={} hiddenCriticalBudget={} hiddenTrackedBudget={} editActive={} editGeneralBudget={} postEditSpill={} postEditGeneralBudget={} postEditSpillFrames={} postEditSpillPressureMs={:.2f} splitByOwnership={} generalCriticalBudget={} generalNonCriticalBudget={} stackedCap={} stackedClipMs={:.2f} stackedClipThresholdMs={:.2f} stackedGeneralBudget={} generalSplit=ownCrit/ownNon/edit/coll/vis/spec/timed:{}/{}/{}/{}/{}/{}/{} frameSurface=inlineBricks/inlineMs/parallelBricks/parallelWorkers/parallelWallMs/asyncEnqueued/asyncRejected/asyncEnqueueMs/asyncWorkerMs:{}/{:.2f}/{}/{}/{:.2f}/{}/{}/{:.2f}/{:.2f}",
                         frameCount,
                         prePublishSurfaceExtracted,
                         prePublishSurfaceTerrainCriticalExtracted,
@@ -16660,7 +19263,39 @@ int RunSandbox(int argc, char* argv[]) {
                             ? 0ull
                             : sparseStartupPublicRenderOpenedFrame,
                         sparseHiddenExactMissPostOpenCatchupFrames,
-                        sparsePagePublishQueue.Size());
+                        sparsePagePublishQueue.Size(),
+                        prePublishSurfaceGeneralBudget,
+                        prePublishSurfaceHiddenCriticalBudget,
+                        prePublishSurfaceHiddenTrackedBudget,
+                        prePublishSurfaceBudgetDecision.editActive ? 1u : 0u,
+                        sparsePrePublishEditGeneralSurfaceBudget,
+                        prePublishSurfaceBudgetDecision.postEditGeneralSpillActive ? 1u : 0u,
+                        sparsePrePublishPostEditGeneralSurfaceBudget,
+                        sparsePrePublishPostEditGeneralSpillFrames,
+                        sparsePrePublishPostEditGeneralSpillPressureMs,
+                        prePublishSurfaceBudgetDecision.splitGeneralByOwnership ? 1u : 0u,
+                        prePublishSurfaceBudgetDecision.generalCriticalBudget,
+                        prePublishSurfaceBudgetDecision.generalNonCriticalBudget,
+                        prePublishSurfaceBudgetDecision.stackedWorkGeneralCapActive ? 1u : 0u,
+                        perfSparseClipmapPrepMs,
+                        sparsePrePublishStackedClipmapPrepThresholdMs,
+                        sparsePrePublishStackedGeneralSurfaceBudget,
+                        prePublishSurfaceGeneralOwnershipCriticalExtracted,
+                        prePublishSurfaceGeneralOwnershipNonCriticalExtracted,
+                        prePublishSurfaceGeneralEditedExtracted,
+                        prePublishSurfaceGeneralCollisionExtracted,
+                        prePublishSurfaceGeneralVisibleExtracted,
+                        prePublishSurfaceGeneralSpeculativeExtracted,
+                        prePublishSurfaceGeneralTimedExtracted,
+                        prePublishSurfaceStats.surfaceInlineExtractionBricksLastFrame,
+                        prePublishSurfaceStats.surfaceInlineExtractionMsLastFrame,
+                        prePublishSurfaceStats.parallelSurfaceExtractionBricksLastFrame,
+                        prePublishSurfaceStats.parallelSurfaceExtractionWorkersLastFrame,
+                        prePublishSurfaceStats.parallelSurfaceExtractionWallMsLastFrame,
+                        prePublishSurfaceStats.asyncSurfaceExtractionEnqueuedLastFrame,
+                        prePublishSurfaceStats.asyncSurfaceExtractionRejectedLastFrame,
+                        prePublishSurfaceStats.asyncSurfaceExtractionEnqueueMsLastFrame,
+                        prePublishSurfaceStats.asyncSurfaceExtractionWorkerMsLastFrame);
                 }
             }
             promoteSparseSurfaceReadyPublishes(sparseSurfaceReadyPublishScanBudget);
@@ -16811,7 +19446,8 @@ int RunSandbox(int argc, char* argv[]) {
                             sparseCompletedFenceForUpload,
                             Simulation::SparseResidencyClass::Edited,
                             &pendingPublish) &&
-                        !(sparseTerrainCriticalPublishOvertime &&
+                        !((sparseTerrainCriticalPublishOvertime ||
+                           sparseMidMeshEditStrokeLive) &&
                           (sparsePagePublishQueue.PopReadyOfClass(
                                sparseFrameIndexU32,
                                sparseCompletedFenceForUpload,
@@ -16888,6 +19524,17 @@ int RunSandbox(int argc, char* argv[]) {
                 }
                 if (pendingPublish.residencyClass == Simulation::SparseResidencyClass::Edited) {
                     ++sparseEditedPageTablePublishesPublishedLastFrame;
+                    // Stroke-brick trace (Loop 108 staircase): pairs with
+                    // EDIT_TELEM_BRICKS dab coords — the per-coord dab->publish
+                    // frame delta IS the user-visible stroke catch-up latency.
+                    if (editTelemetryEnabled) {
+                        spdlog::info(
+                            "EDIT_TELEM_PUBLISH frame={} coord=({},{},{})",
+                            frameCount,
+                            pendingPublish.coord.x,
+                            pendingPublish.coord.y,
+                            pendingPublish.coord.z);
+                    }
                 }
                 if (pendingPublish.readyFrame == sparseFrameIndexU32 &&
                     pendingPublish.readyFenceValue == 0u &&
@@ -17197,8 +19844,65 @@ int RunSandbox(int argc, char* argv[]) {
                     sparseMidMeshUploadedCullValid &&
                     (frameCount - sparseMidMeshLastContentRebuildFrame) <
                         sparseMidMeshContentRebuildThrottleFrames;
+                bool midMeshPublicationIdentityInvalidated = false;
+                Simulation::BrickCoord
+                    midMeshPublicationInvalidatedActiveCoord;
+                Simulation::BrickCoord
+                    midMeshPublicationInvalidatedCurrentCoord;
+                uint32_t midMeshPublicationInvalidatedSlot = UINT32_MAX;
+                uint64_t midMeshPublicationInvalidatedActiveContent = 0u;
+                uint64_t midMeshPublicationInvalidatedCurrentContent = 0u;
+                bool midMeshPublicationInvalidatedCurrentExists = false;
+                for (const auto& [coord, active] :
+                     sparseMidMeshPublicationActive) {
+                    Simulation::BrickCoord currentCoord{};
+                    uint64_t currentContentSerial = 0u;
+                    const bool currentIdentityExists =
+                        sparseClipmapTileCache.GetMidMeshTileCurrentIdentityBySlot(
+                            active.slot,
+                            &currentCoord,
+                            &currentContentSerial);
+                    if (!currentIdentityExists ||
+                        !(currentCoord == coord) ||
+                        currentContentSerial !=
+                            active.identity.contentSerial) {
+                        midMeshPublicationIdentityInvalidated = true;
+                        midMeshPublicationInvalidatedActiveCoord = coord;
+                        midMeshPublicationInvalidatedCurrentCoord =
+                            currentCoord;
+                        midMeshPublicationInvalidatedSlot = active.slot;
+                        midMeshPublicationInvalidatedActiveContent =
+                            active.identity.contentSerial;
+                        midMeshPublicationInvalidatedCurrentContent =
+                            currentContentSerial;
+                        midMeshPublicationInvalidatedCurrentExists =
+                            currentIdentityExists;
+                        break;
+                    }
+                }
+                if (midMeshPublicationIdentityInvalidated &&
+                    enableRuntimeLog) {
+                    spdlog::info(
+                        "MIDMESH_PUBLICATION_IDENTITY_INVALIDATED "
+                        "frame={} slot={} active={},{},{} "
+                        "activeContent={} currentExists={} "
+                        "current={},{},{} currentContent={}",
+                        frameCount,
+                        midMeshPublicationInvalidatedSlot,
+                        midMeshPublicationInvalidatedActiveCoord.x,
+                        midMeshPublicationInvalidatedActiveCoord.y,
+                        midMeshPublicationInvalidatedActiveCoord.z,
+                        midMeshPublicationInvalidatedActiveContent,
+                        midMeshPublicationInvalidatedCurrentExists ? 1 : 0,
+                        midMeshPublicationInvalidatedCurrentCoord.x,
+                        midMeshPublicationInvalidatedCurrentCoord.y,
+                        midMeshPublicationInvalidatedCurrentCoord.z,
+                        midMeshPublicationInvalidatedCurrentContent);
+                }
                 const bool midMeshContentChangeDue =
-                    midMeshContentChanged && !contentRebuildThrottled;
+                    midMeshContentChanged &&
+                    (!contentRebuildThrottled ||
+                     midMeshPublicationIdentityInvalidated);
                 // The previous attempt failed (overflowed a GPU cap) and the camera is
                 // still within the rebuild radius of that failure -> the rebuilt snapshot
                 // would cover the same tiles and fail identically. Don't burn ~39ms/frame
@@ -17212,12 +19916,22 @@ int RunSandbox(int argc, char* argv[]) {
                 // changed tiles — keep firing (even if the camera is still) until the
                 // mid-mesh has fully caught up. (Does NOT override the overflow backoff.)
                 const bool midMeshDeferredCatchup =
-                    sparseClipmapTileCache.LastMidMeshDeferredTiles() > 0u;
+                    sparseClipmapTileCache.LastMidMeshDeferredTiles() > 0u ||
+                    (debugMidMeshNeighborStitch &&
+                     sparseClipmapTileCache
+                             .LastMidMeshNeighborStitchPendingTiles() >
+                         0u);
                 // P1.5: a budgeted incremental upload may have deferred dirty tiles to
                 // bound per-frame cost; keep firing (camera still) until they all upload.
                 const bool midMeshUploadCatchup =
                     sparseMidMeshIncrementalUpload && sparseClipmapTileCache.HasMidMeshDirtyPayload();
-                if (midMeshRetryFutile ||
+                const bool debugFreezeMidMeshRebuildThisFrame =
+                    ((debugFreezeMidCpuRebuild && frameCount >= debugFreezeMidAfterFrame) ||
+                     ((debugFreezeMidMovementSystems || debugFreezeMidMeshRebuild) &&
+                      frameCount >= debugFreezeMidAfterFrame)) &&
+                    sparseMidMeshUploadedCullValid;
+                if (debugFreezeMidMeshRebuildThisFrame ||
+                    midMeshRetryFutile ||
                     (!midMeshContentChangeDue && !midMeshCullMoved &&
                      !midMeshCullTurned && !midMeshDeferredCatchup && !midMeshUploadCatchup)) {
                     // Current mesh still matches resident height tiles and the conservative
@@ -17228,6 +19942,24 @@ int RunSandbox(int argc, char* argv[]) {
                     }
                 Simulation::SparseSurfaceGpuSnapshot midMeshSnapshot;
                 SparseSurfaceUploadTicket midMeshTicket;
+                std::vector<
+                    Simulation::MidMeshNeighborDrawableIdentity>
+                    midMeshNeighborDrawableIdentities;
+                if (debugMidMeshNeighborStitch) {
+                    midMeshNeighborDrawableIdentities.reserve(
+                        sparseMidMeshPublicationActive.size());
+                    for (const auto& [coord, active] :
+                         sparseMidMeshPublicationActive) {
+                        midMeshNeighborDrawableIdentities.push_back({
+                            coord,
+                            active.identity.contentSerial,
+                            active.identity.cacheRevision,
+                            active.buildVersion,
+                            active.mergeCells,
+                            active.childMask
+                        });
+                    }
+                }
                 Simulation::SparseMidHeightSurfaceBuildConfig midMeshBuildConfig;
                 midMeshBuildConfig.maxFaces = sparseMidMeshMaxFaces;
                 midMeshBuildConfig.maxTiles = sparseMidMeshMaxTiles;
@@ -17252,6 +19984,30 @@ int RunSandbox(int argc, char* argv[]) {
                 midMeshBuildConfig.forceMergeCells =
                     ReadUIntEnv("VENPOD_SPARSE_MID_MESH_FORCE_MERGE", 0u);
                 midMeshBuildConfig.emitWater = sparseMidMeshEmitWater;
+                // Y-aware edit suppression (default ON): an edit only masks mesh
+                // cells whose surface band it touches. 0 => old XZ-only rule for
+                // A/B (punched permanent ground holes below mid-air strokes).
+                static const bool sparseMidMeshEditSuppressYAware =
+                    ReadUIntEnv("VENPOD_SPARSE_MID_MESH_EDIT_SUPPRESS_Y_AWARE", 1u) != 0u;
+                midMeshBuildConfig.editSuppressYAware = sparseMidMeshEditSuppressYAware;
+                // Live stroke window (default OFF since Loop 88): the edit-window
+                // publish priority makes brush bricks render live via the exact
+                // surface + near raymarch, so the permissive column suppression
+                // (which showed the raymarch fallback "gash" during strokes) is
+                // no longer needed. Env re-enables it for A/B.
+                static const bool sparseMidMeshEditLiveWindowEnabled =
+                    ReadUIntEnv("VENPOD_SPARSE_MID_MESH_EDIT_LIVE_WINDOW", 0u) != 0u;
+                midMeshBuildConfig.editStrokeLiveWindow =
+                    sparseMidMeshEditLiveWindowEnabled && sparseMidMeshEditStrokeLive;
+                // Backfill bound (Loop 89): yield edited columns to the raymarch
+                // only within the edit-aware layers' reach; beyond it keep the
+                // procedural mesh (kills the translucent ghost-ribbon artifact
+                // over edits made at range/altitude).
+                static const float sparseMidMeshEditSuppressMaxDistance =
+                    static_cast<float>(ReadUIntEnv(
+                        "VENPOD_SPARSE_MID_MESH_EDIT_SUPPRESS_MAX_DISTANCE", 384u));
+                midMeshBuildConfig.editSuppressMaxDistance =
+                    sparseMidMeshEditSuppressMaxDistance;
                 midMeshBuildConfig.distanceCull = sparseMidMeshDistanceCull;
                 midMeshBuildConfig.frustumCull = sparseMidMeshFrustumCull;
                 midMeshBuildConfig.cameraX = cameraPos.x;
@@ -17286,6 +20042,40 @@ int RunSandbox(int argc, char* argv[]) {
                 midMeshBuildConfig.asyncRemesh = sparseMidMeshAsyncRemesh;
                 midMeshBuildConfig.extractScratch = sparseMidMeshExtractScratch;
                 midMeshBuildConfig.workStealExtract = sparseMidMeshWorkSteal;
+                midMeshBuildConfig.childHandoffMode = sparseMidMeshChildHandoffMode;
+                midMeshBuildConfig.debugPublicationContract =
+                    debugMidMeshPublicationContract;
+                midMeshBuildConfig.debugWaveTrace = debugMidMeshWaveTrace;
+                midMeshBuildConfig.debugWaveTraceBinSize = debugMidMeshWaveTraceBinSize;
+                midMeshBuildConfig.debugWaveTraceMaxBins = debugMidMeshWaveTraceMaxBins;
+                midMeshBuildConfig.debugDrawTrace = debugMidMeshDrawTrace;
+                midMeshBuildConfig.debugDrawTraceMaxRows = debugMidMeshDrawTraceMaxRows;
+                midMeshBuildConfig.debugWavePixelMode = debugMidMeshWavePixelMode;
+                midMeshBuildConfig.debugDisableChildSuppression =
+                    debugDisableMidMeshChildSuppression;
+                midMeshBuildConfig.debugDisableSkirts =
+                    debugDisableMidMeshSkirts;
+                midMeshBuildConfig.debugNeighborStitch =
+                    debugMidMeshNeighborStitch;
+                midMeshBuildConfig.debugNeighborStitchAtomicClosure =
+                    debugMidMeshNeighborStitch;
+                midMeshBuildConfig
+                    .debugNeighborStitchDrawableIdentities =
+                    debugMidMeshNeighborStitch
+                    ? &midMeshNeighborDrawableIdentities
+                    : nullptr;
+                midMeshBuildConfig.debugDisableDirtyRedraw =
+                    debugDisableMidMeshDirtyRedraw;
+                midMeshBuildConfig.debugSuppressNearDirtyUpload =
+                    debugSuppressNearMidMeshDirtyUpload;
+                midMeshBuildConfig.debugSuppressNearDirtyUploadDistance =
+                    debugSuppressNearMidMeshDirtyUploadDistance;
+                midMeshBuildConfig.suppressVisibleDirtyUpload =
+                    sparseMidMeshSuppressVisibleDirtyUpload;
+                midMeshBuildConfig.suppressVisibleNewUpload =
+                    sparseMidMeshSuppressVisibleNewUpload;
+                midMeshBuildConfig.suppressVisibleDirtyUploadPadding =
+                    sparseMidMeshSuppressVisibleDirtyPadding;
                 // Split the chain so a failure names the stage that rejected it and the
                 // snapshot's counts-vs-caps -> the replay log pins the exact overflow cap.
                 // Throttle-robust timing split: BUILD self-time is pure CPU; STAGE+EMIT
@@ -17295,6 +20085,169 @@ int RunSandbox(int argc, char* argv[]) {
                 const bool midMeshBuilt =
                     sparseClipmapTileCache.BuildMidHeightSurfaceSnapshot(midMeshSnapshot, midMeshBuildConfig);
                 const float midMeshBuildMs = ticksToMs(SDL_GetPerformanceCounter() - midMeshBuildStart);
+                std::vector<Simulation::MidMeshPublicationDebugTile>
+                    midMeshPublicationTiles;
+                std::unordered_map<
+                    Simulation::BrickCoord,
+                    const Simulation::MidMeshPublicationDebugTile*,
+                    Simulation::BrickCoordHash> midMeshPublicationByCoord;
+                sparseClipmapTileCache.CollectMidMeshPublicationDebugTiles(
+                    midMeshPublicationTiles);
+                midMeshPublicationByCoord.reserve(midMeshPublicationTiles.size());
+                for (const Simulation::MidMeshPublicationDebugTile& tile :
+                     midMeshPublicationTiles) {
+                    midMeshPublicationByCoord[tile.coord] = &tile;
+                }
+                if (debugMidMeshPublicationContract || debugMidMeshTopology) {
+                    if (midMeshBuilt) {
+                        sparseMidMeshPublicationPostHold.clear();
+                        sparseMidMeshPublicationDesired.clear();
+                        for (const Simulation::SparseSurfaceDrawBatch& batch :
+                             midMeshSnapshot.drawBatches) {
+                            sparseMidMeshPublicationPostHold.insert(batch.coord);
+                            sparseMidMeshPublicationDesired.insert(batch.coord);
+                        }
+                        sparseMidMeshPublicationSuppressedNew.clear();
+                        for (const Simulation::BrickCoord& coord :
+                             sparseClipmapTileCache
+                                 .LastMidMeshVisibleSuppressedNewCoords()) {
+                            sparseMidMeshPublicationSuppressedNew.insert(coord);
+                            sparseMidMeshPublicationDesired.insert(coord);
+                        }
+                        sparseMidMeshPublicationSuppressedDirty.clear();
+                        for (const Simulation::BrickCoord& coord :
+                             sparseClipmapTileCache
+                                 .LastMidMeshVisibleSuppressedDirtyCoords()) {
+                            sparseMidMeshPublicationSuppressedDirty.insert(coord);
+                        }
+                        sparseMidMeshPublicationHeldChildren.clear();
+                        for (const Simulation::BrickCoord& coord :
+                             sparseClipmapTileCache.LastMidMeshHeldChildCoords()) {
+                            sparseMidMeshPublicationHeldChildren.insert(coord);
+                        }
+                    }
+                }
+                auto publicationIdentityFor =
+                    [](const Simulation::MidMeshPublicationDebugTile& tile) {
+                        return MidMeshPublicationIdentity{
+                            tile.coord,
+                            tile.currentContentSerial,
+                            tile.cpuMeshReady
+                                ? tile.cacheRevision
+                                : tile.cacheRevision + 1u
+                        };
+                    };
+                auto markPublicationStage = [&](
+                    const std::vector<Simulation::BrickCoord>& coords,
+                    uint64_t MidMeshPublicationLifecycle::*member) {
+                        if (!debugMidMeshPublicationContract) {
+                            return;
+                        }
+                        for (const Simulation::BrickCoord& coord : coords) {
+                            const auto projectionIt =
+                                midMeshPublicationByCoord.find(coord);
+                            if (projectionIt == midMeshPublicationByCoord.end()) {
+                                continue;
+                            }
+                            const auto& tile = *projectionIt->second;
+                            if (!tile.cpuMeshReady) {
+                                continue;
+                            }
+                            MidMeshPublicationLifecycle& lifecycle =
+                                sparseMidMeshPublicationLifecycle[
+                                    publicationIdentityFor(tile)];
+                            uint64_t& stageFrame = lifecycle.*member;
+                            if (stageFrame == UINT64_MAX) {
+                                stageFrame = frameCount;
+                            }
+                        }
+                    };
+                auto commitPublicationActive = [&](
+                    const std::vector<Simulation::BrickCoord>& coords,
+                    bool fullUpload) {
+                        if (fullUpload) {
+                            sparseMidMeshPublicationActive.clear();
+                        }
+                        for (const Simulation::BrickCoord& coord : coords) {
+                            const auto projectionIt =
+                                midMeshPublicationByCoord.find(coord);
+                            if (projectionIt == midMeshPublicationByCoord.end()) {
+                                sparseMidMeshPublicationActive.erase(coord);
+                                continue;
+                            }
+                            const auto& tile = *projectionIt->second;
+                            if (!tile.cpuMeshReady) {
+                                sparseMidMeshPublicationActive.erase(coord);
+                                continue;
+                            }
+                            const MidMeshPublicationIdentity identity =
+                                publicationIdentityFor(tile);
+                            if (debugMidMeshPublicationContract) {
+                                MidMeshPublicationLifecycle& lifecycle =
+                                    sparseMidMeshPublicationLifecycle[identity];
+                                if (lifecycle.copiedFrame == UINT64_MAX) {
+                                    lifecycle.copiedFrame = frameCount;
+                                }
+                                if (lifecycle.activeFrame == UINT64_MAX) {
+                                    lifecycle.activeFrame = frameCount;
+                                }
+                            }
+                            const bool cellSizeValid =
+                                tile.currentCellSize > 0.0f &&
+                                tile.currentCellSize <=
+                                    static_cast<float>(UINT32_MAX) &&
+                                std::floor(tile.currentCellSize) ==
+                                    tile.currentCellSize;
+                            if (!cellSizeValid ||
+                                !tile.packedSamples ||
+                                tile.packedSampleCount == 0u) {
+                                spdlog::error(
+                                    "MIDMESH_PACKED_SAMPLE_CUSTODY_REJECT "
+                                    "frame={} coord={},{},{} slot={} "
+                                    "cellSize={} samples={}",
+                                    frameCount,
+                                    coord.x,
+                                    coord.y,
+                                    coord.z,
+                                    tile.slot,
+                                    tile.currentCellSize,
+                                    tile.packedSampleCount);
+                                sparseMidMeshPublicationActive.erase(coord);
+                                continue;
+                            }
+                            MidMeshPublicationActiveState active;
+                            active.identity = identity;
+                            active.slot = tile.slot;
+                            active.originX = tile.cacheOriginX;
+                            active.originZ = tile.cacheOriginZ;
+                            active.ring = tile.cacheRing;
+                            active.cellSize =
+                                static_cast<uint32_t>(tile.currentCellSize);
+                            active.buildVersion = tile.cacheBuildVersion;
+                            active.mergeCells = tile.cacheMergeCells;
+                            active.childMask = tile.cacheChildMask;
+                            active.faceCount = tile.cacheFaceCount;
+                            active.cullDistanceEnabled =
+                                tile.cacheCullDistanceEnabled;
+                            active.cullFrustumEnabled =
+                                tile.cacheCullFrustumEnabled;
+                            active.cullCameraX = tile.cacheCullCameraX;
+                            active.cullCameraZ = tile.cacheCullCameraZ;
+                            active.cullMinDistance =
+                                tile.cacheCullMinDistance;
+                            active.cullMaxDistance =
+                                tile.cacheCullMaxDistance;
+                            active.cullPadding = tile.cacheCullPadding;
+                            if (debugMidMeshTopology) {
+                                active.packedSamples.assign(
+                                    tile.packedSamples,
+                                    tile.packedSamples +
+                                        tile.packedSampleCount);
+                            }
+                            sparseMidMeshPublicationActive[coord] =
+                                std::move(active);
+                        }
+                    };
                 const uint64_t midMeshStageEmitStart = SDL_GetPerformanceCounter();
                 // P1.5: prefer the incremental dirty-payload upload (only re-extracted
                 // tiles); fall back to the full StageSnapshot when it can't apply (first
@@ -17305,15 +20258,29 @@ int RunSandbox(int argc, char* argv[]) {
                 bool midMeshDirtyUpload = false;
                 if (midMeshBuilt && sparseMidMeshIncrementalUpload) {
                     SparseSurfaceUploadTicket midMeshDirtyTicket;
-                    if (sparseMidMeshGpuResources.StageDirtyPayloadSnapshot(midMeshSnapshot, &midMeshDirtyTicket) &&
-                        sparseMidMeshGpuResources.EmitCopy(commandList.Get(), midMeshDirtyTicket)) {
-                        // Partial ack: clear exactly the tiles the GPU committed; budgeted
-                        // overflow stays dirty + re-fires next frame (drains the recenter).
-                        sparseClipmapTileCache.AckMidMeshDirtyUpload(midMeshDirtyTicket.uploadedPayloadBricks);
+                    if (sparseMidMeshGpuResources.StageDirtyPayloadSnapshot(
+                            midMeshSnapshot, &midMeshDirtyTicket)) {
                         midMeshTicket = midMeshDirtyTicket;
                         midMeshStaged = true;
-                        midMeshEmitted = true;
-                        midMeshDirtyUpload = true;
+                        markPublicationStage(
+                            midMeshDirtyTicket.uploadedPayloadBricks,
+                            &MidMeshPublicationLifecycle::stagedFrame);
+                        if (sparseMidMeshGpuResources.EmitCopy(
+                                commandList.Get(), midMeshDirtyTicket)) {
+                            // Partial ack remains after EmitCopy: a failed copy keeps
+                            // the dirty set pending and the previous active payload intact.
+                            sparseClipmapTileCache.AckMidMeshDirtyUpload(
+                                midMeshDirtyTicket.uploadedPayloadBricks);
+                            midMeshEmitted = true;
+                            midMeshDirtyUpload = true;
+                            for (const Simulation::BrickCoord& coord :
+                                 midMeshDirtyTicket.removedBricks) {
+                                sparseMidMeshPublicationActive.erase(coord);
+                            }
+                            commitPublicationActive(
+                                midMeshDirtyTicket.uploadedPayloadBricks,
+                                false);
+                        }
                     }
                 }
                 if (!midMeshEmitted) {
@@ -17323,12 +20290,32 @@ int RunSandbox(int argc, char* argv[]) {
                     // rather than uploading an empty buffer (which would blank the floor).
                     const bool fullUploadValid = midMeshBuilt && !midMeshSnapshot.faces.empty();
                     midMeshStaged =
-                        fullUploadValid && sparseMidMeshGpuResources.StageSnapshot(midMeshSnapshot, &midMeshTicket);
+                        fullUploadValid &&
+                        sparseMidMeshGpuResources.StageSnapshot(
+                            midMeshSnapshot, &midMeshTicket);
+                    std::vector<Simulation::BrickCoord> fullUploadCoords;
+                    if (midMeshStaged &&
+                        (debugMidMeshPublicationContract ||
+                         debugMidMeshTopology)) {
+                        fullUploadCoords.reserve(midMeshSnapshot.drawBatches.size());
+                        for (const Simulation::SparseSurfaceDrawBatch& batch :
+                             midMeshSnapshot.drawBatches) {
+                            fullUploadCoords.push_back(batch.coord);
+                        }
+                        markPublicationStage(
+                            fullUploadCoords,
+                            &MidMeshPublicationLifecycle::stagedFrame);
+                    }
                     midMeshEmitted =
-                        midMeshStaged && sparseMidMeshGpuResources.EmitCopy(commandList.Get(), midMeshTicket);
+                        midMeshStaged &&
+                        sparseMidMeshGpuResources.EmitCopy(
+                            commandList.Get(), midMeshTicket);
                     if (midMeshEmitted && sparseMidMeshIncrementalUpload) {
                         // The full upload re-seeded the whole GPU buffer; all dirty covered.
                         sparseClipmapTileCache.AckMidMeshDirtyUploadAll();
+                    }
+                    if (midMeshEmitted) {
+                        commitPublicationActive(fullUploadCoords, true);
                     }
                 }
                 const float midMeshStageEmitMs =
@@ -17356,6 +20343,625 @@ int RunSandbox(int argc, char* argv[]) {
                         sparseMidMeshIncrementalUpload
                             ? sparseMidMeshGpuResources.LastDirtyStageRejectReason()
                             : "off");
+                }
+                // Superseded by the identity-safe per-frame projection below.
+                if (false && debugMidMeshPublicationContract && midMeshBuilt) {
+                    std::vector<Simulation::MidMeshGpuExtractDirtyTile> currentTiles;
+                    sparseClipmapTileCache.CollectAllResidentMidMeshGpuExtractTiles(currentTiles);
+
+                    std::unordered_map<
+                        Simulation::BrickCoord,
+                        MidMeshPublicationDebugState,
+                        Simulation::BrickCoordHash> currentState;
+                    currentState.reserve(currentTiles.size());
+                    for (const Simulation::MidMeshGpuExtractDirtyTile& tile : currentTiles) {
+                        if (tile.faceCount == 0u) {
+                            continue;
+                        }
+                        currentState[tile.coord] = {
+                            tile.faceCount,
+                            tile.mergeCells,
+                            tile.childMask,
+                            tile.meshContentVersion
+                        };
+                    }
+
+                    // Mirror the child-mask metadata associated with the payload that
+                    // EmitCopy just committed. SparseSurfaceGpuResources already mirrors
+                    // the actual face payload and draw metadata at the same point; this
+                    // debug map adds only the mid-specific ownership fields.
+                    if (midMeshEmitted) {
+                        if (!midMeshDirtyUpload) {
+                            sparseMidMeshDebugPublishedState.clear();
+                            sparseMidMeshDebugPublishedState.reserve(
+                                midMeshSnapshot.drawBatches.size());
+                            for (const Simulation::SparseSurfaceDrawBatch& batch :
+                                 midMeshSnapshot.drawBatches) {
+                                const auto currentIt = currentState.find(batch.coord);
+                                if (currentIt != currentState.end()) {
+                                    sparseMidMeshDebugPublishedState[batch.coord] =
+                                        currentIt->second;
+                                }
+                            }
+                        } else {
+                            for (const Simulation::BrickCoord& coord :
+                                 midMeshTicket.removedBricks) {
+                                sparseMidMeshDebugPublishedState.erase(coord);
+                            }
+                            for (const Simulation::BrickCoord& coord :
+                                 midMeshTicket.uploadedPayloadBricks) {
+                                const auto currentIt = currentState.find(coord);
+                                if (currentIt != currentState.end()) {
+                                    sparseMidMeshDebugPublishedState[coord] =
+                                        currentIt->second;
+                                } else {
+                                    sparseMidMeshDebugPublishedState.erase(coord);
+                                }
+                            }
+                        }
+                    }
+
+                    std::unordered_set<
+                        Simulation::BrickCoord,
+                        Simulation::BrickCoordHash> postHoldSet;
+                    postHoldSet.reserve(midMeshSnapshot.drawBatches.size());
+                    for (const Simulation::SparseSurfaceDrawBatch& batch :
+                         midMeshSnapshot.drawBatches) {
+                        postHoldSet.insert(batch.coord);
+                    }
+
+                    std::unordered_set<
+                        Simulation::BrickCoord,
+                        Simulation::BrickCoordHash> desiredSet = postHoldSet;
+                    const auto& suppressedNewCoords =
+                        sparseClipmapTileCache.LastMidMeshVisibleSuppressedNewCoords();
+                    desiredSet.reserve(desiredSet.size() + suppressedNewCoords.size());
+                    for (const Simulation::BrickCoord& coord : suppressedNewCoords) {
+                        desiredSet.insert(coord);
+                    }
+
+                    std::vector<Simulation::BrickCoord> gpuDrawableCoords;
+                    sparseMidMeshGpuResources.CollectDrawableCoords(gpuDrawableCoords);
+                    std::unordered_set<
+                        Simulation::BrickCoord,
+                        Simulation::BrickCoordHash> gpuDrawableSet;
+                    gpuDrawableSet.reserve(gpuDrawableCoords.size());
+                    for (const Simulation::BrickCoord& coord : gpuDrawableCoords) {
+                        gpuDrawableSet.insert(coord);
+                    }
+
+                    std::vector<Simulation::BrickCoord> desiredMissingGpuCoords;
+                    desiredMissingGpuCoords.reserve(desiredSet.size());
+                    uint32_t postHoldMissingGpu = 0u;
+                    uint32_t suppressedNewMissingGpu = 0u;
+                    for (const Simulation::BrickCoord& coord : desiredSet) {
+                        if (gpuDrawableSet.find(coord) != gpuDrawableSet.end()) {
+                            continue;
+                        }
+                        desiredMissingGpuCoords.push_back(coord);
+                        if (postHoldSet.find(coord) != postHoldSet.end()) {
+                            ++postHoldMissingGpu;
+                        }
+                    }
+                    for (const Simulation::BrickCoord& coord : suppressedNewCoords) {
+                        if (gpuDrawableSet.find(coord) == gpuDrawableSet.end()) {
+                            ++suppressedNewMissingGpu;
+                        }
+                    }
+
+                    std::vector<Simulation::BrickCoord> gpuStaleUndesiredCoords;
+                    gpuStaleUndesiredCoords.reserve(gpuDrawableSet.size());
+                    for (const Simulation::BrickCoord& coord : gpuDrawableSet) {
+                        if (desiredSet.find(coord) == desiredSet.end()) {
+                            gpuStaleUndesiredCoords.push_back(coord);
+                        }
+                    }
+
+                    std::unordered_set<
+                        Simulation::BrickCoord,
+                        Simulation::BrickCoordHash> desiredMissingGpuSet;
+                    desiredMissingGpuSet.reserve(desiredMissingGpuCoords.size());
+                    for (const Simulation::BrickCoord& coord : desiredMissingGpuCoords) {
+                        desiredMissingGpuSet.insert(coord);
+                        sparseMidMeshDebugMissingSinceFrame.try_emplace(coord, frameCount);
+                    }
+                    for (auto it = sparseMidMeshDebugMissingSinceFrame.begin();
+                         it != sparseMidMeshDebugMissingSinceFrame.end();) {
+                        if (desiredMissingGpuSet.find(it->first) ==
+                            desiredMissingGpuSet.end()) {
+                            it = sparseMidMeshDebugMissingSinceFrame.erase(it);
+                        } else {
+                            ++it;
+                        }
+                    }
+                    uint64_t maxMissingAge = 0u;
+                    for (const auto& [coord, firstFrame] :
+                         sparseMidMeshDebugMissingSinceFrame) {
+                        (void)coord;
+                        maxMissingAge = std::max(
+                            maxMissingAge,
+                            frameCount >= firstFrame ? frameCount - firstFrame : 0u);
+                    }
+
+                    uint32_t publishedUnknown = 0u;
+                    uint32_t staleGpuPayloads = 0u;
+                    uint32_t staleFaceCounts = 0u;
+                    uint32_t staleMergeCells = 0u;
+                    uint32_t staleChildMasks = 0u;
+                    uint32_t staleContentVersions = 0u;
+                    uint32_t staleVisibleDirtyPayloads = 0u;
+                    uint32_t staleParentMasks = 0u;
+                    uint32_t gpuMirrorMismatches = 0u;
+                    std::unordered_set<
+                        Simulation::BrickCoord,
+                        Simulation::BrickCoordHash> suppressedDirtySet;
+                    const auto& suppressedDirtyCoords =
+                        sparseClipmapTileCache
+                            .LastMidMeshVisibleSuppressedDirtyCoords();
+                    suppressedDirtySet.reserve(suppressedDirtyCoords.size());
+                    for (const Simulation::BrickCoord& coord :
+                         suppressedDirtyCoords) {
+                        suppressedDirtySet.insert(coord);
+                    }
+                    std::string firstStalePayloads;
+                    uint32_t stalePayloadSamples = 0u;
+                    for (const Simulation::BrickCoord& coord : gpuDrawableCoords) {
+                        const auto publishedIt =
+                            sparseMidMeshDebugPublishedState.find(coord);
+                        if (publishedIt == sparseMidMeshDebugPublishedState.end()) {
+                            ++publishedUnknown;
+                            continue;
+                        }
+                        const auto currentIt = currentState.find(coord);
+                        if (currentIt != currentState.end()) {
+                            const bool faceCountStale =
+                                currentIt->second.faceCount !=
+                                publishedIt->second.faceCount;
+                            const bool mergeCellsStale =
+                                currentIt->second.mergeCells !=
+                                publishedIt->second.mergeCells;
+                            const bool childMaskStale =
+                                currentIt->second.childMask !=
+                                publishedIt->second.childMask;
+                            const bool contentVersionStale =
+                                currentIt->second.contentVersion !=
+                                publishedIt->second.contentVersion;
+                            const bool stale =
+                                faceCountStale ||
+                                mergeCellsStale ||
+                                childMaskStale ||
+                                contentVersionStale;
+                            if (stale) {
+                                ++staleGpuPayloads;
+                                staleFaceCounts += faceCountStale ? 1u : 0u;
+                                staleMergeCells += mergeCellsStale ? 1u : 0u;
+                                staleChildMasks += childMaskStale ? 1u : 0u;
+                                staleContentVersions +=
+                                    contentVersionStale ? 1u : 0u;
+                                staleVisibleDirtyPayloads +=
+                                    suppressedDirtySet.find(coord) !=
+                                            suppressedDirtySet.end()
+                                        ? 1u
+                                        : 0u;
+                                if (stalePayloadSamples < 8u) {
+                                    if (!firstStalePayloads.empty()) {
+                                        firstStalePayloads += ";";
+                                    }
+                                    firstStalePayloads += fmt::format(
+                                        "{},{},{}:faces={}->{} merge={}->{} child={:X}->{:X} content={}->{}",
+                                        coord.x,
+                                        coord.y,
+                                        coord.z,
+                                        publishedIt->second.faceCount,
+                                        currentIt->second.faceCount,
+                                        publishedIt->second.mergeCells,
+                                        currentIt->second.mergeCells,
+                                        publishedIt->second.childMask & 0xFu,
+                                        currentIt->second.childMask & 0xFu,
+                                        publishedIt->second.contentVersion,
+                                        currentIt->second.contentVersion);
+                                    ++stalePayloadSamples;
+                                }
+                            }
+                            if (coord.y > 0 &&
+                                childMaskStale) {
+                                ++staleParentMasks;
+                            }
+                        }
+                        SparseSurfaceGpuBrickDebugInfo gpuInfo;
+                        if (!sparseMidMeshGpuResources.TryGetBrickDebugInfo(
+                                coord, &gpuInfo) ||
+                            gpuInfo.payloadFaceCount !=
+                                publishedIt->second.faceCount) {
+                            ++gpuMirrorMismatches;
+                        }
+                    }
+
+                    auto twicePlusClamped = [](int32_t value, int32_t add) {
+                        const int64_t wide =
+                            static_cast<int64_t>(value) * 2ll +
+                            static_cast<int64_t>(add);
+                        return static_cast<int32_t>(std::clamp<int64_t>(
+                            wide,
+                            static_cast<int64_t>(
+                                std::numeric_limits<int32_t>::min()),
+                            static_cast<int64_t>(
+                                std::numeric_limits<int32_t>::max())));
+                    };
+                    auto countMaskBits = [](uint32_t mask) {
+                        mask &= 0xFu;
+                        return
+                            ((mask >> 0u) & 1u) +
+                            ((mask >> 1u) & 1u) +
+                            ((mask >> 2u) & 1u) +
+                            ((mask >> 3u) & 1u);
+                    };
+
+                    uint32_t gpuParents = 0u;
+                    uint32_t ownershipUnknownParents = 0u;
+                    uint32_t holeParents = 0u;
+                    uint32_t holeQuadrants = 0u;
+                    uint32_t overlapParents = 0u;
+                    uint32_t overlapQuadrants = 0u;
+                    std::string firstOwnershipBad;
+                    uint32_t ownershipBadSamples = 0u;
+                    for (const Simulation::BrickCoord& parentCoord :
+                         gpuDrawableCoords) {
+                        if (parentCoord.y <= 0) {
+                            continue;
+                        }
+                        ++gpuParents;
+                        const auto publishedIt =
+                            sparseMidMeshDebugPublishedState.find(parentCoord);
+                        if (publishedIt == sparseMidMeshDebugPublishedState.end()) {
+                            ++ownershipUnknownParents;
+                            continue;
+                        }
+
+                        uint32_t gpuChildMask = 0u;
+                        for (int32_t dz = 0; dz <= 1; ++dz) {
+                            for (int32_t dx = 0; dx <= 1; ++dx) {
+                                const Simulation::BrickCoord childCoord{
+                                    twicePlusClamped(parentCoord.x, dx),
+                                    parentCoord.y - 1,
+                                    twicePlusClamped(parentCoord.z, dz)
+                                };
+                                if (gpuDrawableSet.find(childCoord) !=
+                                    gpuDrawableSet.end()) {
+                                    gpuChildMask |=
+                                        1u << static_cast<uint32_t>(dz * 2 + dx);
+                                }
+                            }
+                        }
+
+                        const uint32_t publishedMask =
+                            publishedIt->second.childMask & 0xFu;
+                        const uint32_t holeMask =
+                            publishedMask & (~gpuChildMask & 0xFu);
+                        const uint32_t overlapMask =
+                            gpuChildMask & (~publishedMask & 0xFu);
+                        if (holeMask != 0u) {
+                            ++holeParents;
+                            holeQuadrants += countMaskBits(holeMask);
+                        }
+                        if (overlapMask != 0u) {
+                            ++overlapParents;
+                            overlapQuadrants += countMaskBits(overlapMask);
+                        }
+
+                        const auto currentIt = currentState.find(parentCoord);
+                        const bool staleMask =
+                            currentIt != currentState.end() &&
+                            currentIt->second.childMask !=
+                                publishedIt->second.childMask;
+                        if ((holeMask != 0u || overlapMask != 0u || staleMask) &&
+                            ownershipBadSamples < 8u) {
+                            if (!firstOwnershipBad.empty()) {
+                                firstOwnershipBad += ";";
+                            }
+                            firstOwnershipBad += fmt::format(
+                                "{},{},{}:pub={:X}/cur={:X}/child={:X}/hole={:X}/over={:X}",
+                                parentCoord.x,
+                                parentCoord.y,
+                                parentCoord.z,
+                                publishedMask,
+                                currentIt != currentState.end()
+                                    ? currentIt->second.childMask & 0xFu
+                                    : 0u,
+                                gpuChildMask,
+                                holeMask,
+                                overlapMask);
+                            ++ownershipBadSamples;
+                        }
+                    }
+
+                    // Direct parent/child presence misses overlaps that jump a ring:
+                    // a ring-4 parent can still draw over a ring-2/1/0 descendant when
+                    // its direct ring-3 child is absent. Expand every tile's active
+                    // parent quadrants onto a ring-0 tile lattice and compare the CPU
+                    // desired topology with the GPU-published topology.
+                    struct MidMeshTopologyCellState {
+                        uint32_t owners = 0u;
+                        uint32_t ownerRingMask = 0u;
+                    };
+                    using MidMeshTopologyMap = std::unordered_map<
+                        Simulation::BrickCoord,
+                        MidMeshTopologyCellState,
+                        Simulation::BrickCoordHash>;
+                    MidMeshTopologyMap desiredTopology;
+                    MidMeshTopologyMap gpuTopology;
+                    auto addTopologyCoverage = [](
+                        const Simulation::BrickCoord& coord,
+                        const MidMeshPublicationDebugState& state,
+                        MidMeshTopologyMap& coverage) {
+                        if (coord.y < 0 || coord.y > 8) {
+                            return false;
+                        }
+                        const int32_t scale = 1 << coord.y;
+                        const int64_t baseX =
+                            static_cast<int64_t>(coord.x) *
+                            static_cast<int64_t>(scale);
+                        const int64_t baseZ =
+                            static_cast<int64_t>(coord.z) *
+                            static_cast<int64_t>(scale);
+                        const uint32_t childMask = state.childMask & 0xFu;
+                        for (int32_t dz = 0; dz < scale; ++dz) {
+                            for (int32_t dx = 0; dx < scale; ++dx) {
+                                if (coord.y > 0) {
+                                    const uint32_t qx =
+                                        dx * 2 >= scale ? 1u : 0u;
+                                    const uint32_t qz =
+                                        dz * 2 >= scale ? 1u : 0u;
+                                    const uint32_t bit =
+                                        1u << (qz * 2u + qx);
+                                    if ((childMask & bit) != 0u) {
+                                        continue;
+                                    }
+                                }
+                                const int64_t cellX = baseX + dx;
+                                const int64_t cellZ = baseZ + dz;
+                                if (cellX <
+                                        std::numeric_limits<int32_t>::min() ||
+                                    cellX >
+                                        std::numeric_limits<int32_t>::max() ||
+                                    cellZ <
+                                        std::numeric_limits<int32_t>::min() ||
+                                    cellZ >
+                                        std::numeric_limits<int32_t>::max()) {
+                                    continue;
+                                }
+                                const Simulation::BrickCoord cell{
+                                    static_cast<int32_t>(cellX),
+                                    0,
+                                    static_cast<int32_t>(cellZ)
+                                };
+                                MidMeshTopologyCellState& cellState =
+                                    coverage[cell];
+                                ++cellState.owners;
+                                cellState.ownerRingMask |=
+                                    1u << static_cast<uint32_t>(coord.y);
+                            }
+                        }
+                        return true;
+                    };
+                    uint32_t topologyDesiredUnknown = 0u;
+                    uint32_t topologyGpuUnknown = 0u;
+                    for (const Simulation::BrickCoord& coord : desiredSet) {
+                        const auto currentIt = currentState.find(coord);
+                        if (currentIt == currentState.end() ||
+                            !addTopologyCoverage(
+                                coord,
+                                currentIt->second,
+                                desiredTopology)) {
+                            ++topologyDesiredUnknown;
+                        }
+                    }
+                    for (const Simulation::BrickCoord& coord : gpuDrawableSet) {
+                        const auto publishedIt =
+                            sparseMidMeshDebugPublishedState.find(coord);
+                        if (publishedIt ==
+                                sparseMidMeshDebugPublishedState.end() ||
+                            !addTopologyCoverage(
+                                coord,
+                                publishedIt->second,
+                                gpuTopology)) {
+                            ++topologyGpuUnknown;
+                        }
+                    }
+
+                    uint32_t desiredCoverageCells = 0u;
+                    uint32_t gpuCoverageCells = 0u;
+                    uint32_t topologyMissingCells = 0u;
+                    uint32_t topologyStaleCells = 0u;
+                    uint32_t topologyMismatchCells = 0u;
+                    uint32_t topologyCountMismatchCells = 0u;
+                    uint32_t topologyRingMismatchCells = 0u;
+                    uint32_t desiredOverlapCells = 0u;
+                    uint32_t gpuOverlapCells = 0u;
+                    uint32_t desiredMaxOwners = 0u;
+                    uint32_t gpuMaxOwners = 0u;
+                    std::vector<Simulation::BrickCoord>
+                        topologyOverlapSamples;
+                    std::string topologyOwnerMismatchSamples;
+                    uint32_t topologyOwnerMismatchSampleCount = 0u;
+                    topologyOverlapSamples.reserve(8u);
+                    for (const auto& [cell, desiredCell] :
+                         desiredTopology) {
+                        const uint32_t desiredOwners =
+                            desiredCell.owners;
+                        desiredCoverageCells += desiredOwners > 0u ? 1u : 0u;
+                        desiredOverlapCells +=
+                            desiredOwners > 1u ? 1u : 0u;
+                        desiredMaxOwners =
+                            std::max(desiredMaxOwners, desiredOwners);
+                        const auto gpuIt = gpuTopology.find(cell);
+                        const uint32_t gpuOwners =
+                            gpuIt != gpuTopology.end()
+                                ? gpuIt->second.owners
+                                : 0u;
+                        const uint32_t gpuRingMask =
+                            gpuIt != gpuTopology.end()
+                                ? gpuIt->second.ownerRingMask
+                                : 0u;
+                        const bool countMismatch =
+                            desiredOwners != gpuOwners;
+                        const bool ringMismatch =
+                            desiredCell.ownerRingMask != gpuRingMask;
+                        topologyMissingCells +=
+                            desiredOwners > 0u && gpuOwners == 0u ? 1u : 0u;
+                        topologyCountMismatchCells += countMismatch ? 1u : 0u;
+                        topologyRingMismatchCells += ringMismatch ? 1u : 0u;
+                        topologyMismatchCells +=
+                            countMismatch || ringMismatch ? 1u : 0u;
+                        if ((countMismatch || ringMismatch) &&
+                            topologyOwnerMismatchSampleCount < 8u) {
+                            if (!topologyOwnerMismatchSamples.empty()) {
+                                topologyOwnerMismatchSamples += ";";
+                            }
+                            topologyOwnerMismatchSamples += fmt::format(
+                                "{},{}:owners={}->{} rings={:X}->{:X}",
+                                cell.x,
+                                cell.z,
+                                desiredOwners,
+                                gpuOwners,
+                                desiredCell.ownerRingMask,
+                                gpuRingMask);
+                            ++topologyOwnerMismatchSampleCount;
+                        }
+                    }
+                    for (const auto& [cell, gpuCell] : gpuTopology) {
+                        const uint32_t gpuOwners = gpuCell.owners;
+                        gpuCoverageCells += gpuOwners > 0u ? 1u : 0u;
+                        if (gpuOwners > 1u) {
+                            ++gpuOverlapCells;
+                            if (topologyOverlapSamples.size() < 8u) {
+                                topologyOverlapSamples.push_back(cell);
+                            }
+                        }
+                        gpuMaxOwners = std::max(gpuMaxOwners, gpuOwners);
+                        const auto desiredIt = desiredTopology.find(cell);
+                        if (desiredIt == desiredTopology.end()) {
+                            ++topologyStaleCells;
+                            ++topologyCountMismatchCells;
+                            ++topologyRingMismatchCells;
+                            ++topologyMismatchCells;
+                            if (topologyOwnerMismatchSampleCount < 8u) {
+                                if (!topologyOwnerMismatchSamples.empty()) {
+                                    topologyOwnerMismatchSamples += ";";
+                                }
+                                topologyOwnerMismatchSamples += fmt::format(
+                                    "{},{}:owners=0->{} rings=0->{:X}",
+                                    cell.x,
+                                    cell.z,
+                                    gpuOwners,
+                                    gpuCell.ownerRingMask);
+                                ++topologyOwnerMismatchSampleCount;
+                            }
+                        }
+                    }
+
+                    auto coordLess = [](
+                        const Simulation::BrickCoord& a,
+                        const Simulation::BrickCoord& b) {
+                        if (a.y != b.y) {
+                            return a.y < b.y;
+                        }
+                        if (a.x != b.x) {
+                            return a.x < b.x;
+                        }
+                        return a.z < b.z;
+                    };
+                    std::sort(
+                        desiredMissingGpuCoords.begin(),
+                        desiredMissingGpuCoords.end(),
+                        coordLess);
+                    std::sort(
+                        gpuStaleUndesiredCoords.begin(),
+                        gpuStaleUndesiredCoords.end(),
+                        coordLess);
+                    auto formatCoordSample = [](
+                        const std::vector<Simulation::BrickCoord>& coords) {
+                        std::string sample;
+                        const size_t count = std::min<size_t>(coords.size(), 8u);
+                        for (size_t i = 0; i < count; ++i) {
+                            if (!sample.empty()) {
+                                sample += ";";
+                            }
+                            sample += fmt::format(
+                                "{},{},{}",
+                                coords[i].x,
+                                coords[i].y,
+                                coords[i].z);
+                        }
+                        return sample;
+                    };
+
+                    spdlog::info(
+                        "MIDMESH_PUBLICATION_CONTRACT frame={} desired={} postHold={} gpuDrawable={} "
+                        "missing=desired/postHold/suppressedNew:{}/{}/{} maxMissingAge={} "
+                        "gpuStaleUndesired={} holds=new/dirty/child:{}/{}/{} "
+                        "payload=tracked/unknown/stale/staleParentMask/mirrorMismatch:{}/{}/{}/{}/{} "
+                        "staleReason=faces/merge/child/content/visibleDirty:{}/{}/{}/{}/{} "
+                        "ownership=parents/unknown/holeParents/holeQuadrants/overlapParents/overlapQuadrants:"
+                        "{}/{}/{}/{}/{}/{} "
+                        "topology=desiredCells/gpuCells/missing/stale/mismatch/countMismatch/ringMismatch/"
+                        "desiredOverlap/gpuOverlap/maxDesired/maxGpu/unknownDesired/unknownGpu:"
+                        "{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{} "
+                        "missingCoords=[{}] staleCoords=[{}] ownershipBad=[{}] "
+                        "stalePayloads=[{}] topologyOverlap=[{}] topologyOwnerMismatch=[{}]",
+                        frameCount,
+                        static_cast<uint32_t>(desiredSet.size()),
+                        static_cast<uint32_t>(postHoldSet.size()),
+                        static_cast<uint32_t>(gpuDrawableSet.size()),
+                        static_cast<uint32_t>(desiredMissingGpuCoords.size()),
+                        postHoldMissingGpu,
+                        suppressedNewMissingGpu,
+                        maxMissingAge,
+                        static_cast<uint32_t>(gpuStaleUndesiredCoords.size()),
+                        static_cast<uint32_t>(suppressedNewCoords.size()),
+                        static_cast<uint32_t>(
+                            sparseClipmapTileCache
+                                .LastMidMeshVisibleSuppressedDirtyCoords()
+                                .size()),
+                        static_cast<uint32_t>(
+                            sparseClipmapTileCache.LastMidMeshHeldChildCoords()
+                                .size()),
+                        static_cast<uint32_t>(
+                            sparseMidMeshDebugPublishedState.size()),
+                        publishedUnknown,
+                        staleGpuPayloads,
+                        staleParentMasks,
+                        gpuMirrorMismatches,
+                        staleFaceCounts,
+                        staleMergeCells,
+                        staleChildMasks,
+                        staleContentVersions,
+                        staleVisibleDirtyPayloads,
+                        gpuParents,
+                        ownershipUnknownParents,
+                        holeParents,
+                        holeQuadrants,
+                        overlapParents,
+                        overlapQuadrants,
+                        desiredCoverageCells,
+                        gpuCoverageCells,
+                        topologyMissingCells,
+                        topologyStaleCells,
+                        topologyMismatchCells,
+                        topologyCountMismatchCells,
+                        topologyRingMismatchCells,
+                        desiredOverlapCells,
+                        gpuOverlapCells,
+                        desiredMaxOwners,
+                        gpuMaxOwners,
+                        topologyDesiredUnknown,
+                        topologyGpuUnknown,
+                        formatCoordSample(desiredMissingGpuCoords),
+                        formatCoordSample(gpuStaleUndesiredCoords),
+                        firstOwnershipBad,
+                        firstStalePayloads,
+                        formatCoordSample(topologyOverlapSamples),
+                        topologyOwnerMismatchSamples);
                 }
                 // ===== Phase B1.1: GPU mesh-extraction INPUT side (SHADOW) =====
                 // Upload ONLY the dirty tiles' height samples + per-tile metadata into
@@ -18582,6 +22188,639 @@ int RunSandbox(int argc, char* argv[]) {
                 }
                 }
             }
+            if (debugMidMeshPublicationContract &&
+                sparseClipmapTileCacheReady &&
+                sparseMidMeshGpuResources.IsInitialized()) {
+                std::vector<Simulation::MidMeshPublicationDebugTile> projectionTiles;
+                sparseClipmapTileCache.CollectMidMeshPublicationDebugTiles(
+                    projectionTiles);
+                std::unordered_map<
+                    Simulation::BrickCoord,
+                    const Simulation::MidMeshPublicationDebugTile*,
+                    Simulation::BrickCoordHash> projectionByCoord;
+                projectionByCoord.reserve(projectionTiles.size());
+                auto targetIdentityFor =
+                    [](const Simulation::MidMeshPublicationDebugTile& tile) {
+                        return MidMeshPublicationIdentity{
+                            tile.coord,
+                            tile.currentContentSerial,
+                            tile.cpuMeshReady
+                                ? tile.cacheRevision
+                                : tile.cacheRevision + 1u
+                        };
+                    };
+                for (const Simulation::MidMeshPublicationDebugTile& tile :
+                     projectionTiles) {
+                    projectionByCoord[tile.coord] = &tile;
+                    if (!tile.generationReady) {
+                        continue;
+                    }
+                    const MidMeshPublicationContentIdentity contentIdentity{
+                        tile.coord,
+                        tile.currentContentSerial
+                    };
+                    const auto [generationIt, inserted] =
+                        sparseMidMeshGenerationReadyFrame.try_emplace(
+                            contentIdentity, frameCount);
+                    (void)inserted;
+                    MidMeshPublicationLifecycle& lifecycle =
+                        sparseMidMeshPublicationLifecycle[
+                            targetIdentityFor(tile)];
+                    lifecycle.generationReadyFrame =
+                        std::min(
+                            lifecycle.generationReadyFrame,
+                            generationIt->second);
+                    if (tile.cpuMeshReady &&
+                        lifecycle.cpuReadyFrame == UINT64_MAX) {
+                        lifecycle.cpuReadyFrame = frameCount;
+                    }
+                }
+
+                std::vector<Simulation::BrickCoord> gpuDrawableCoords;
+                sparseMidMeshGpuResources.CollectDrawableCoords(
+                    gpuDrawableCoords);
+                std::unordered_set<
+                    Simulation::BrickCoord,
+                    Simulation::BrickCoordHash> gpuDrawableSet;
+                gpuDrawableSet.reserve(gpuDrawableCoords.size());
+                for (const Simulation::BrickCoord& coord : gpuDrawableCoords) {
+                    gpuDrawableSet.insert(coord);
+                }
+
+                uint32_t missing = 0u;
+                uint32_t postHoldMissing = 0u;
+                uint32_t suppressedNewMissing = 0u;
+                uint32_t lifecycleGeneration = 0u;
+                uint32_t lifecycleCpu = 0u;
+                uint32_t lifecycleStaged = 0u;
+                uint32_t lifecycleCopied = 0u;
+                uint32_t lifecycleActive = 0u;
+                uint32_t lifecycleReadyPending = 0u;
+                uint64_t maxReadyAge = 0u;
+                uint64_t maxGenerationAge = 0u;
+                uint64_t maxCpuAge = 0u;
+                uint64_t maxStagedAge = 0u;
+                uint64_t maxCopiedAge = 0u;
+                std::vector<Simulation::BrickCoord> missingCoords;
+                for (const Simulation::BrickCoord& coord :
+                     sparseMidMeshPublicationDesired) {
+                    const bool drawable =
+                        gpuDrawableSet.find(coord) != gpuDrawableSet.end();
+                    if (!drawable) {
+                        ++missing;
+                        missingCoords.push_back(coord);
+                        if (sparseMidMeshPublicationPostHold.find(coord) !=
+                            sparseMidMeshPublicationPostHold.end()) {
+                            ++postHoldMissing;
+                        }
+                        if (sparseMidMeshPublicationSuppressedNew.find(coord) !=
+                            sparseMidMeshPublicationSuppressedNew.end()) {
+                            ++suppressedNewMissing;
+                        }
+                    }
+                    const auto projectionIt = projectionByCoord.find(coord);
+                    if (projectionIt == projectionByCoord.end()) {
+                        continue;
+                    }
+                    const Simulation::MidMeshPublicationDebugTile& tile =
+                        *projectionIt->second;
+                    const MidMeshPublicationIdentity targetIdentity =
+                        targetIdentityFor(tile);
+                    const auto lifecycleIt =
+                        sparseMidMeshPublicationLifecycle.find(targetIdentity);
+                    if (lifecycleIt == sparseMidMeshPublicationLifecycle.end()) {
+                        continue;
+                    }
+                    const MidMeshPublicationLifecycle& lifecycle =
+                        lifecycleIt->second;
+                    const auto ageSince = [&](uint64_t eventFrame) {
+                        return eventFrame == UINT64_MAX || frameCount < eventFrame
+                            ? 0u
+                            : frameCount - eventFrame;
+                    };
+                    lifecycleGeneration +=
+                        lifecycle.generationReadyFrame != UINT64_MAX ? 1u : 0u;
+                    lifecycleCpu +=
+                        lifecycle.cpuReadyFrame != UINT64_MAX ? 1u : 0u;
+                    lifecycleStaged +=
+                        lifecycle.stagedFrame != UINT64_MAX ? 1u : 0u;
+                    lifecycleCopied +=
+                        lifecycle.copiedFrame != UINT64_MAX ? 1u : 0u;
+                    const auto activeIt =
+                        sparseMidMeshPublicationActive.find(coord);
+                    const bool targetActive =
+                        activeIt != sparseMidMeshPublicationActive.end() &&
+                        activeIt->second.identity == targetIdentity;
+                    lifecycleActive += targetActive ? 1u : 0u;
+                    if (lifecycle.cpuReadyFrame != UINT64_MAX && !targetActive) {
+                        ++lifecycleReadyPending;
+                        maxReadyAge =
+                            std::max(
+                                maxReadyAge,
+                                ageSince(lifecycle.cpuReadyFrame));
+                    }
+                    if (lifecycle.generationReadyFrame != UINT64_MAX &&
+                        lifecycle.cpuReadyFrame == UINT64_MAX) {
+                        maxGenerationAge =
+                            std::max(
+                                maxGenerationAge,
+                                ageSince(lifecycle.generationReadyFrame));
+                    }
+                    if (lifecycle.cpuReadyFrame != UINT64_MAX &&
+                        lifecycle.stagedFrame == UINT64_MAX) {
+                        maxCpuAge =
+                            std::max(
+                                maxCpuAge,
+                                ageSince(lifecycle.cpuReadyFrame));
+                    }
+                    if (lifecycle.stagedFrame != UINT64_MAX &&
+                        lifecycle.copiedFrame == UINT64_MAX) {
+                        maxStagedAge =
+                            std::max(
+                                maxStagedAge,
+                                ageSince(lifecycle.stagedFrame));
+                    }
+                    if (lifecycle.copiedFrame != UINT64_MAX && !targetActive) {
+                        maxCopiedAge =
+                            std::max(
+                                maxCopiedAge,
+                                ageSince(lifecycle.copiedFrame));
+                    }
+                }
+
+                uint32_t gpuStaleUndesired = 0u;
+                uint32_t publishedUnknown = 0u;
+                uint32_t staleGpuPayloads = 0u;
+                uint32_t staleFaceCounts = 0u;
+                uint32_t staleMergeCells = 0u;
+                uint32_t staleChildMasks = 0u;
+                uint32_t staleContentSerials = 0u;
+                uint32_t staleVisibleDirtyPayloads = 0u;
+                uint32_t staleParentMasks = 0u;
+                uint32_t gpuMirrorMismatches = 0u;
+                uint32_t contentIdentityAliases = 0u;
+                uint32_t cacheRevisionAliases = 0u;
+                uint32_t originIdentityAliases = 0u;
+                uint32_t ringIdentityAliases = 0u;
+                uint32_t buildIdentityAliases = 0u;
+                std::string identityAliasSamples;
+                uint32_t identityAliasSampleCount = 0u;
+                for (const Simulation::BrickCoord& coord : gpuDrawableCoords) {
+                    if (sparseMidMeshPublicationDesired.find(coord) ==
+                        sparseMidMeshPublicationDesired.end()) {
+                        ++gpuStaleUndesired;
+                    }
+                    const auto activeIt =
+                        sparseMidMeshPublicationActive.find(coord);
+                    if (activeIt == sparseMidMeshPublicationActive.end()) {
+                        ++publishedUnknown;
+                        continue;
+                    }
+                    const MidMeshPublicationActiveState& active =
+                        activeIt->second;
+                    const auto projectionIt = projectionByCoord.find(coord);
+                    bool faceStale = false;
+                    bool mergeStale = false;
+                    bool childStale = false;
+                    bool contentStale = false;
+                    bool revisionStale = false;
+                    bool originStale = false;
+                    bool ringStale = false;
+                    bool buildStale = false;
+                    if (projectionIt != projectionByCoord.end()) {
+                        const auto& current = *projectionIt->second;
+                        faceStale =
+                            current.cacheFaceCount != active.faceCount;
+                        mergeStale =
+                            current.desiredMergeCells != active.mergeCells;
+                        childStale =
+                            current.desiredChildMask != active.childMask;
+                        contentStale =
+                            current.currentContentSerial !=
+                            active.identity.contentSerial;
+                        revisionStale =
+                            current.cpuMeshReady &&
+                            current.cacheRevision !=
+                                active.identity.cacheRevision;
+                        originStale =
+                            current.currentOriginX != active.originX ||
+                            current.currentOriginZ != active.originZ;
+                        ringStale =
+                            current.currentRing != active.ring;
+                        buildStale =
+                            current.desiredBuildVersion !=
+                            active.buildVersion;
+                    } else {
+                        contentStale = true;
+                    }
+                    const bool stale =
+                        faceStale ||
+                        mergeStale ||
+                        childStale ||
+                        contentStale ||
+                        revisionStale ||
+                        originStale ||
+                        ringStale ||
+                        buildStale;
+                    if (stale) {
+                        ++staleGpuPayloads;
+                        staleFaceCounts += faceStale ? 1u : 0u;
+                        staleMergeCells += mergeStale ? 1u : 0u;
+                        staleChildMasks += childStale ? 1u : 0u;
+                        staleContentSerials += contentStale ? 1u : 0u;
+                        staleVisibleDirtyPayloads +=
+                            sparseMidMeshPublicationSuppressedDirty.find(coord) !=
+                                sparseMidMeshPublicationSuppressedDirty.end()
+                                ? 1u
+                                : 0u;
+                        contentIdentityAliases += contentStale ? 1u : 0u;
+                        cacheRevisionAliases += revisionStale ? 1u : 0u;
+                        originIdentityAliases += originStale ? 1u : 0u;
+                        ringIdentityAliases += ringStale ? 1u : 0u;
+                        buildIdentityAliases += buildStale ? 1u : 0u;
+                        if (coord.y > 0 && childStale) {
+                            ++staleParentMasks;
+                        }
+                        if (identityAliasSampleCount < 8u &&
+                            (contentStale || revisionStale ||
+                             originStale || ringStale || buildStale)) {
+                            if (!identityAliasSamples.empty()) {
+                                identityAliasSamples += ";";
+                            }
+                            identityAliasSamples += fmt::format(
+                                "{},{},{}:content={}->{} rev={}->{}",
+                                coord.x,
+                                coord.y,
+                                coord.z,
+                                active.identity.contentSerial,
+                                projectionIt != projectionByCoord.end()
+                                    ? projectionIt->second->currentContentSerial
+                                    : 0u,
+                                active.identity.cacheRevision,
+                                projectionIt != projectionByCoord.end()
+                                    ? projectionIt->second->cacheRevision
+                                    : 0u);
+                            ++identityAliasSampleCount;
+                        }
+                    }
+                    SparseSurfaceGpuBrickDebugInfo gpuInfo;
+                    if (!sparseMidMeshGpuResources.TryGetBrickDebugInfo(
+                            coord, &gpuInfo) ||
+                        gpuInfo.payloadFaceCount != active.faceCount) {
+                        ++gpuMirrorMismatches;
+                    }
+                }
+
+                struct MidMeshTopologyCellState {
+                    uint32_t owners = 0u;
+                    uint32_t ownerRingMask = 0u;
+                };
+                using MidMeshTopologyMap = std::unordered_map<
+                    Simulation::BrickCoord,
+                    MidMeshTopologyCellState,
+                    Simulation::BrickCoordHash>;
+                MidMeshTopologyMap desiredTopology;
+                MidMeshTopologyMap gpuTopology;
+                auto addTopologyCoverage = [](
+                    const Simulation::BrickCoord& coord,
+                    uint32_t childMask,
+                    MidMeshTopologyMap& coverage) {
+                        if (coord.y < 0 || coord.y > 8) {
+                            return false;
+                        }
+                        const int32_t scale = 1 << coord.y;
+                        const int64_t baseX =
+                            static_cast<int64_t>(coord.x) * scale;
+                        const int64_t baseZ =
+                            static_cast<int64_t>(coord.z) * scale;
+                        for (int32_t dz = 0; dz < scale; ++dz) {
+                            for (int32_t dx = 0; dx < scale; ++dx) {
+                                if (coord.y > 0) {
+                                    const uint32_t qx =
+                                        dx * 2 >= scale ? 1u : 0u;
+                                    const uint32_t qz =
+                                        dz * 2 >= scale ? 1u : 0u;
+                                    if ((childMask &
+                                         (1u << (qz * 2u + qx))) != 0u) {
+                                        continue;
+                                    }
+                                }
+                                const int64_t x = baseX + dx;
+                                const int64_t z = baseZ + dz;
+                                if (x < INT32_MIN || x > INT32_MAX ||
+                                    z < INT32_MIN || z > INT32_MAX) {
+                                    continue;
+                                }
+                                MidMeshTopologyCellState& state =
+                                    coverage[Simulation::BrickCoord{
+                                        static_cast<int32_t>(x),
+                                        0,
+                                        static_cast<int32_t>(z)
+                                    }];
+                                ++state.owners;
+                                state.ownerRingMask |=
+                                    1u << static_cast<uint32_t>(coord.y);
+                            }
+                        }
+                        return true;
+                    };
+                uint32_t topologyDesiredUnknown = 0u;
+                uint32_t topologyGpuUnknown = 0u;
+                for (const Simulation::BrickCoord& coord :
+                     sparseMidMeshPublicationDesired) {
+                    const auto projectionIt = projectionByCoord.find(coord);
+                    if (projectionIt == projectionByCoord.end() ||
+                        projectionIt->second->desiredChildMask == 0xFFFFFFFFu ||
+                        !addTopologyCoverage(
+                            coord,
+                            projectionIt->second->desiredChildMask,
+                            desiredTopology)) {
+                        ++topologyDesiredUnknown;
+                    }
+                }
+                for (const Simulation::BrickCoord& coord : gpuDrawableCoords) {
+                    const auto activeIt =
+                        sparseMidMeshPublicationActive.find(coord);
+                    if (activeIt == sparseMidMeshPublicationActive.end() ||
+                        !addTopologyCoverage(
+                            coord,
+                            activeIt->second.childMask,
+                            gpuTopology)) {
+                        ++topologyGpuUnknown;
+                    }
+                }
+
+                uint32_t desiredCoverageCells = 0u;
+                uint32_t gpuCoverageCells = 0u;
+                uint32_t topologyMissingCells = 0u;
+                uint32_t topologyStaleCells = 0u;
+                uint32_t topologyMismatchCells = 0u;
+                uint32_t topologyCountMismatchCells = 0u;
+                uint32_t topologyRingMismatchCells = 0u;
+                uint32_t desiredOverlapCells = 0u;
+                uint32_t gpuOverlapCells = 0u;
+                uint32_t desiredMaxOwners = 0u;
+                uint32_t gpuMaxOwners = 0u;
+                for (const auto& [cell, desiredCell] : desiredTopology) {
+                    desiredCoverageCells += desiredCell.owners > 0u ? 1u : 0u;
+                    desiredOverlapCells += desiredCell.owners > 1u ? 1u : 0u;
+                    desiredMaxOwners =
+                        std::max(desiredMaxOwners, desiredCell.owners);
+                    const auto gpuIt = gpuTopology.find(cell);
+                    const uint32_t gpuOwners =
+                        gpuIt != gpuTopology.end() ? gpuIt->second.owners : 0u;
+                    const uint32_t gpuRingMask =
+                        gpuIt != gpuTopology.end()
+                            ? gpuIt->second.ownerRingMask
+                            : 0u;
+                    const bool countMismatch =
+                        desiredCell.owners != gpuOwners;
+                    const bool ringMismatch =
+                        desiredCell.ownerRingMask != gpuRingMask;
+                    topologyMissingCells +=
+                        desiredCell.owners > 0u && gpuOwners == 0u ? 1u : 0u;
+                    topologyCountMismatchCells += countMismatch ? 1u : 0u;
+                    topologyRingMismatchCells += ringMismatch ? 1u : 0u;
+                    topologyMismatchCells +=
+                        countMismatch || ringMismatch ? 1u : 0u;
+                }
+                for (const auto& [cell, gpuCell] : gpuTopology) {
+                    (void)cell;
+                    gpuCoverageCells += gpuCell.owners > 0u ? 1u : 0u;
+                    gpuOverlapCells += gpuCell.owners > 1u ? 1u : 0u;
+                    gpuMaxOwners = std::max(gpuMaxOwners, gpuCell.owners);
+                    if (desiredTopology.find(cell) == desiredTopology.end()) {
+                        ++topologyStaleCells;
+                        ++topologyCountMismatchCells;
+                        ++topologyRingMismatchCells;
+                        ++topologyMismatchCells;
+                    }
+                }
+
+                auto countMaskBits = [](uint32_t mask) {
+                    mask &= 0xFu;
+                    return
+                        ((mask >> 0u) & 1u) +
+                        ((mask >> 1u) & 1u) +
+                        ((mask >> 2u) & 1u) +
+                        ((mask >> 3u) & 1u);
+                };
+                uint32_t gpuParents = 0u;
+                uint32_t ownershipUnknownParents = 0u;
+                uint32_t holeParents = 0u;
+                uint32_t holeQuadrants = 0u;
+                uint32_t overlapParents = 0u;
+                uint32_t overlapQuadrants = 0u;
+                for (const Simulation::BrickCoord& parentCoord :
+                     gpuDrawableCoords) {
+                    if (parentCoord.y <= 0) {
+                        continue;
+                    }
+                    ++gpuParents;
+                    const auto activeIt =
+                        sparseMidMeshPublicationActive.find(parentCoord);
+                    if (activeIt == sparseMidMeshPublicationActive.end()) {
+                        ++ownershipUnknownParents;
+                        continue;
+                    }
+                    if (parentCoord.y > 8) {
+                        ++ownershipUnknownParents;
+                        continue;
+                    }
+                    const int32_t scale = 1 << parentCoord.y;
+                    const int32_t half = scale / 2;
+                    const int64_t baseX =
+                        static_cast<int64_t>(parentCoord.x) * scale;
+                    const int64_t baseZ =
+                        static_cast<int64_t>(parentCoord.z) * scale;
+                    const uint32_t parentRingBit =
+                        1u << static_cast<uint32_t>(parentCoord.y);
+                    const uint32_t parentMask =
+                        activeIt->second.childMask & 0xFu;
+                    uint32_t holeMask = 0u;
+                    uint32_t overlapMask = 0u;
+                    for (int32_t dz = 0; dz <= 1; ++dz) {
+                        for (int32_t dx = 0; dx <= 1; ++dx) {
+                            const uint32_t quadrantBit =
+                                1u << static_cast<uint32_t>(dz * 2 + dx);
+                            const bool parentYields =
+                                (parentMask & quadrantBit) != 0u;
+                            bool quadrantHole = false;
+                            bool quadrantOverlap = false;
+                            for (int32_t cellDz = 0;
+                                 cellDz < half;
+                                 ++cellDz) {
+                                for (int32_t cellDx = 0;
+                                     cellDx < half;
+                                     ++cellDx) {
+                                    const int64_t x =
+                                        baseX + dx * half + cellDx;
+                                    const int64_t z =
+                                        baseZ + dz * half + cellDz;
+                                    if (x < INT32_MIN || x > INT32_MAX ||
+                                        z < INT32_MIN || z > INT32_MAX) {
+                                        quadrantHole = true;
+                                        continue;
+                                    }
+                                    const auto cellIt = gpuTopology.find(
+                                        Simulation::BrickCoord{
+                                            static_cast<int32_t>(x),
+                                            0,
+                                            static_cast<int32_t>(z)});
+                                    const uint32_t owners =
+                                        cellIt != gpuTopology.end()
+                                        ? cellIt->second.owners
+                                        : 0u;
+                                    const uint32_t ringMask =
+                                        cellIt != gpuTopology.end()
+                                        ? cellIt->second.ownerRingMask
+                                        : 0u;
+                                    if (parentYields) {
+                                        quadrantHole |= owners == 0u;
+                                        quadrantOverlap |=
+                                            owners > 1u ||
+                                            (ringMask & parentRingBit) != 0u;
+                                    } else {
+                                        quadrantHole |= owners == 0u;
+                                        quadrantOverlap |=
+                                            owners != 1u ||
+                                            ringMask != parentRingBit;
+                                    }
+                                }
+                            }
+                            holeMask |=
+                                quadrantHole ? quadrantBit : 0u;
+                            overlapMask |=
+                                quadrantOverlap ? quadrantBit : 0u;
+                        }
+                    }
+                    if (holeMask != 0u) {
+                        ++holeParents;
+                        holeQuadrants += countMaskBits(holeMask);
+                    }
+                    if (overlapMask != 0u) {
+                        ++overlapParents;
+                        overlapQuadrants += countMaskBits(overlapMask);
+                    }
+                }
+
+                auto coordLess = [](
+                    const Simulation::BrickCoord& a,
+                    const Simulation::BrickCoord& b) {
+                        if (a.y != b.y) {
+                            return a.y < b.y;
+                        }
+                        if (a.x != b.x) {
+                            return a.x < b.x;
+                        }
+                        return a.z < b.z;
+                    };
+                std::sort(
+                    missingCoords.begin(),
+                    missingCoords.end(),
+                    coordLess);
+                auto formatCoordSample = [](
+                    const std::vector<Simulation::BrickCoord>& coords) {
+                        std::string sample;
+                        for (size_t i = 0;
+                             i < std::min<size_t>(coords.size(), 8u);
+                             ++i) {
+                            if (!sample.empty()) {
+                                sample += ";";
+                            }
+                            sample += fmt::format(
+                                "{},{},{}",
+                                coords[i].x,
+                                coords[i].y,
+                                coords[i].z);
+                        }
+                        return sample;
+                    };
+
+                spdlog::info(
+                    "MIDMESH_PUBLICATION_CONTRACT frame={} desired={} postHold={} gpuDrawable={} "
+                    "missing=desired/postHold/suppressedNew:{}/{}/{} maxMissingAge={} "
+                    "gpuStaleUndesired={} holds=new/dirty/child:{}/{}/{} "
+                    "payload=tracked/unknown/stale/staleParentMask/mirrorMismatch:{}/{}/{}/{}/{} "
+                    "staleReason=faces/merge/child/content/visibleDirty:{}/{}/{}/{}/{} "
+                    "identity=content/revision/origin/ring/build:{}/{}/{}/{}/{} "
+                    "lifecycle=desired/generation/cpu/staged/copied/active/readyPending:"
+                    "{}/{}/{}/{}/{}/{}/{} maxAge=ready/generation/cpu/staged/copied:"
+                    "{}/{}/{}/{}/{} "
+                    "ownership=parents/unknown/holeParents/holeQuadrants/overlapParents/overlapQuadrants:"
+                    "{}/{}/{}/{}/{}/{} "
+                    "topology=desiredCells/gpuCells/missing/stale/mismatch/countMismatch/ringMismatch/"
+                    "desiredOverlap/gpuOverlap/maxDesired/maxGpu/unknownDesired/unknownGpu:"
+                    "{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{} "
+                    "missingCoords=[{}] identityAliases=[{}]",
+                    frameCount,
+                    static_cast<uint32_t>(
+                        sparseMidMeshPublicationDesired.size()),
+                    static_cast<uint32_t>(
+                        sparseMidMeshPublicationPostHold.size()),
+                    static_cast<uint32_t>(gpuDrawableSet.size()),
+                    missing,
+                    postHoldMissing,
+                    suppressedNewMissing,
+                    maxReadyAge,
+                    gpuStaleUndesired,
+                    static_cast<uint32_t>(
+                        sparseMidMeshPublicationSuppressedNew.size()),
+                    static_cast<uint32_t>(
+                        sparseMidMeshPublicationSuppressedDirty.size()),
+                    static_cast<uint32_t>(
+                        sparseMidMeshPublicationHeldChildren.size()),
+                    static_cast<uint32_t>(
+                        sparseMidMeshPublicationActive.size()),
+                    publishedUnknown,
+                    staleGpuPayloads,
+                    staleParentMasks,
+                    gpuMirrorMismatches,
+                    staleFaceCounts,
+                    staleMergeCells,
+                    staleChildMasks,
+                    staleContentSerials,
+                    staleVisibleDirtyPayloads,
+                    contentIdentityAliases,
+                    cacheRevisionAliases,
+                    originIdentityAliases,
+                    ringIdentityAliases,
+                    buildIdentityAliases,
+                    static_cast<uint32_t>(
+                        sparseMidMeshPublicationDesired.size()),
+                    lifecycleGeneration,
+                    lifecycleCpu,
+                    lifecycleStaged,
+                    lifecycleCopied,
+                    lifecycleActive,
+                    lifecycleReadyPending,
+                    maxReadyAge,
+                    maxGenerationAge,
+                    maxCpuAge,
+                    maxStagedAge,
+                    maxCopiedAge,
+                    gpuParents,
+                    ownershipUnknownParents,
+                    holeParents,
+                    holeQuadrants,
+                    overlapParents,
+                    overlapQuadrants,
+                    desiredCoverageCells,
+                    gpuCoverageCells,
+                    topologyMissingCells,
+                    topologyStaleCells,
+                    topologyMismatchCells,
+                    topologyCountMismatchCells,
+                    topologyRingMismatchCells,
+                    desiredOverlapCells,
+                    gpuOverlapCells,
+                    desiredMaxOwners,
+                    gpuMaxOwners,
+                    topologyDesiredUnknown,
+                    topologyGpuUnknown,
+                    formatCoordSample(missingCoords),
+                    identityAliasSamples);
+            }
             perfSparseMidUploadMs = ticksToMs(SDL_GetPerformanceCounter() - perfSparseStepStart);
             perfSparseStepStart = SDL_GetPerformanceCounter();
             sparseVoxelWorld.SetStatsRefreshDeferred(false);
@@ -18662,6 +22901,11 @@ int RunSandbox(int argc, char* argv[]) {
             const auto sparseSurfaceExtractionElapsedMs = [&]() {
                 return ticksToMs(SDL_GetPerformanceCounter() - sparseSurfaceExtractionStartCounter);
             };
+            uint32_t surfaceStageTerrainCriticalExtracted = 0;
+            uint32_t surfaceStageHiddenCriticalExtracted = 0;
+            uint32_t surfaceStageCriticalExtracted = 0;
+            uint32_t surfaceStageNonCriticalExtracted = 0;
+            uint32_t surfaceStageGeneralExtracted = 0;
             sparseVoxelWorld.SetStatsRefreshDeferred(true);
             if (enableSparseTerrainScreenCriticalPrefetch &&
                 sparseSurfaceExtractionHasPending &&
@@ -18683,8 +22927,10 @@ int RunSandbox(int argc, char* argv[]) {
                     if (readiness != Simulation::SparseRenderReadinessState::ResidentMissingSurface) {
                         continue;
                     }
-                    sparseTerrainCriticalProtectedSurfacedLastFrame +=
+                    const uint32_t extracted =
                         sparseVoxelWorld.PumpSurfaceExtractionForCoord(coord) ? 1u : 0u;
+                    sparseTerrainCriticalProtectedSurfacedLastFrame += extracted;
+                    surfaceStageTerrainCriticalExtracted += extracted;
                 }
             }
             if (enableSparseHiddenExactMissFeedback &&
@@ -18694,8 +22940,7 @@ int RunSandbox(int argc, char* argv[]) {
                 (!sparseHiddenExactMissTrackedCoords.empty() ||
                  !sparseHiddenExactMissCriticalCoordsLastFrame.empty())) {
                 const bool hiddenExactPostOpenRepairLaneCriticalOnly =
-                    (enableSparseHiddenExactPostOpenRepairLane ||
-                     enableSparseHiddenExactDeferProactive) &&
+                    enableSparseHiddenExactPostOpenRepairLane &&
                     enableSparseStartupPublicRenderGate &&
                     sparseStartupPublicRenderGateOpened;
                 const std::vector<Simulation::BrickCoord>& hiddenExactForcedSurfaceCoords =
@@ -18756,8 +23001,10 @@ int RunSandbox(int argc, char* argv[]) {
                     if (readiness != Simulation::SparseRenderReadinessState::ResidentMissingSurface) {
                         continue;
                     }
-                    sparseHiddenExactMissSurfacedLastFrame +=
+                    const uint32_t extracted =
                         sparseVoxelWorld.PumpSurfaceExtractionForCoord(coord) ? 1u : 0u;
+                    sparseHiddenExactMissSurfacedLastFrame += extracted;
+                    surfaceStageHiddenCriticalExtracted += extracted;
                 }
                 if (budgetHiddenTrackedScan && trackedCount > 0u) {
                     sparseHiddenExactTrackedSurfaceCursor = (cursor + scanned) % trackedCount;
@@ -18785,10 +23032,15 @@ int RunSandbox(int argc, char* argv[]) {
                 sparseSurfaceExtractionHasPending &&
                 sparseSurfaceExtractionTimeLimited &&
                 sparseSurfaceExtractionRemainingMs < sparseSurfaceGeneralMinBudgetMs;
+            const bool skipGeneralSurfaceForPrePublishBudget =
+                sparsePrePublishGeneralSurfaceBudgetHitThisFrame &&
+                surfaceExtractionBudgetThisFrame > 0u &&
+                sparseSurfaceExtractionHasPending;
             if (surfaceExtractionBudgetThisFrame > 0u &&
                 sparseSurfaceExtractionHasPending &&
                 (!sparseSurfaceExtractionTimeLimited || sparseSurfaceExtractionRemainingMs > 0.0f) &&
-                !skipGeneralSurfaceForStrictBudget) {
+                !skipGeneralSurfaceForStrictBudget &&
+                !skipGeneralSurfaceForPrePublishBudget) {
                 if (sparseOwnershipStageBudgetsActiveThisFrame) {
                     uint32_t remainingSurfaceBudget = surfaceExtractionBudgetThisFrame;
                     const auto pumpGeneralSurfaceOwnership = [&](
@@ -18815,17 +23067,23 @@ int RunSandbox(int argc, char* argv[]) {
                         remainingSurfaceBudget -= std::min(remainingSurfaceBudget, extracted);
                         return extracted;
                     };
-                    sparseOwnershipStageSurfaceCriticalLastFrame += pumpGeneralSurfaceOwnership(
+                    const uint32_t criticalSurfaceExtracted = pumpGeneralSurfaceOwnership(
                         true,
                         remainingSurfaceBudget);
+                    sparseOwnershipStageSurfaceCriticalLastFrame += criticalSurfaceExtracted;
+                    surfaceStageCriticalExtracted += criticalSurfaceExtracted;
                     const uint32_t nonCriticalSurfaceBudget =
                         std::min(
                             remainingSurfaceBudget,
                             sparseOwnershipStageSurfaceNonCriticalBudgetThisFrame);
                     sparseOwnershipStageSurfaceNonCriticalBudgetLastFrame += nonCriticalSurfaceBudget;
-                    sparseOwnershipStageSurfaceNonCriticalLastFrame += pumpGeneralSurfaceOwnership(
+                    const uint32_t nonCriticalSurfaceExtracted = pumpGeneralSurfaceOwnership(
                         false,
                         nonCriticalSurfaceBudget);
+                    sparseOwnershipStageSurfaceNonCriticalLastFrame += nonCriticalSurfaceExtracted;
+                    surfaceStageNonCriticalExtracted += nonCriticalSurfaceExtracted;
+                    surfaceStageGeneralExtracted +=
+                        criticalSurfaceExtracted + nonCriticalSurfaceExtracted;
                 } else if (sparsePrefetchStageBudgetsActiveThisFrame) {
                     uint32_t remainingSurfaceBudget = surfaceExtractionBudgetThisFrame;
                     const auto pumpGeneralSurfaceClass = [&](
@@ -18863,14 +23121,22 @@ int RunSandbox(int argc, char* argv[]) {
                         remainingSurfaceBudget);
                     sparseStageBudgetSurfaceCriticalLastFrame +=
                         editedExtracted + collisionExtracted + visibleExtracted;
+                    surfaceStageCriticalExtracted +=
+                        editedExtracted + collisionExtracted + visibleExtracted;
                     const uint32_t speculativeBudget =
                         std::min(remainingSurfaceBudget, sparsePrefetchStageSurfaceBudget);
                     sparseStageBudgetSurfaceSpeculativeBudgetLastFrame += speculativeBudget;
-                    sparseStageBudgetSurfaceSpeculativeLastFrame += pumpGeneralSurfaceClass(
+                    const uint32_t speculativeExtracted = pumpGeneralSurfaceClass(
                         Simulation::SparseResidencyClass::Speculative,
                         speculativeBudget);
+                    sparseStageBudgetSurfaceSpeculativeLastFrame += speculativeExtracted;
+                    surfaceStageNonCriticalExtracted += speculativeExtracted;
+                    surfaceStageGeneralExtracted +=
+                        editedExtracted + collisionExtracted + visibleExtracted +
+                        speculativeExtracted;
                 } else {
-                    sparseVoxelWorld.PumpSurfaceExtractionAroundTimed(
+                    surfaceStageGeneralExtracted +=
+                        sparseVoxelWorld.PumpSurfaceExtractionAroundTimed(
                         surfaceExtractionBudgetThisFrame,
                         sparseUploadFocus,
                         static_cast<uint32_t>(frameCount),
@@ -19104,9 +23370,50 @@ int RunSandbox(int argc, char* argv[]) {
                     (!enableSparseStartupPublicRenderGate || sparseStartupPublicRenderGateOpened) ? 1u : 0u);
             }
             sparseVoxelWorld.SetStatsRefreshDeferred(false);
-            perfSparseSurfaceExtractMs += ticksToMs(SDL_GetPerformanceCounter() - perfSparseStepStart);
+            const auto& sparseStatsAfterSurface = sparseVoxelWorld.GetStats();
+            const float sparseSurfaceStageElapsedMs =
+                ticksToMs(SDL_GetPerformanceCounter() - perfSparseStepStart);
+            const uint32_t surfaceStageExtracted =
+                surfaceStageTerrainCriticalExtracted +
+                surfaceStageHiddenCriticalExtracted +
+                surfaceStageGeneralExtracted;
+            if (enableRuntimeLog &&
+                (surfaceStageExtracted != 0u ||
+                 perfSparseSurfaceGeneralStrictSkipped != 0u ||
+                 skipGeneralSurfaceForPrePublishBudget)) {
+                spdlog::info(
+                    "PERF_SPARSE_SURFACE_STAGE frame={} extracted={} terrainCritical={} hiddenCritical={} general={} critical={} nonCritical={} budget={} elapsedMs={:.2f} maxMs={:.2f} queued={} protected={} catchup={} skipGeneral={} skipPrePublishBudget={} frameSurface=inlineBricks/inlineMs/parallelBricks/parallelWorkers/parallelWallMs/asyncEnqueued/asyncRejected/asyncEnqueueMs/asyncWorkerMs:{}/{:.2f}/{}/{}/{:.2f}/{}/{}/{:.2f}/{:.2f}",
+                    frameCount,
+                    surfaceStageExtracted,
+                    surfaceStageTerrainCriticalExtracted,
+                    surfaceStageHiddenCriticalExtracted,
+                    surfaceStageGeneralExtracted,
+                    surfaceStageCriticalExtracted,
+                    surfaceStageNonCriticalExtracted,
+                    surfaceExtractionBudgetThisFrame,
+                    sparseSurfaceStageElapsedMs,
+                    sparseSurfaceExtractionMaxMs,
+                    sparseStatsBeforeSurface.surfaceExtractionQueuedBricks,
+                    sparseProtectedSurfaceBacklog ? 1u : 0u,
+                    sparseSurfaceCatchupActive ? 1u : 0u,
+                    perfSparseSurfaceGeneralStrictSkipped,
+                    skipGeneralSurfaceForPrePublishBudget ? 1u : 0u,
+                    sparseStatsAfterSurface.surfaceInlineExtractionBricksLastFrame,
+                    sparseStatsAfterSurface.surfaceInlineExtractionMsLastFrame,
+                    sparseStatsAfterSurface.parallelSurfaceExtractionBricksLastFrame,
+                    sparseStatsAfterSurface.parallelSurfaceExtractionWorkersLastFrame,
+                    sparseStatsAfterSurface.parallelSurfaceExtractionWallMsLastFrame,
+                    sparseStatsAfterSurface.asyncSurfaceExtractionEnqueuedLastFrame,
+                    sparseStatsAfterSurface.asyncSurfaceExtractionRejectedLastFrame,
+                    sparseStatsAfterSurface.asyncSurfaceExtractionEnqueueMsLastFrame,
+                    sparseStatsAfterSurface.asyncSurfaceExtractionWorkerMsLastFrame);
+            }
+            perfSparseSurfaceExtractMs += sparseSurfaceStageElapsedMs;
             perfSparseStepStart = SDL_GetPerformanceCounter();
 
+            if (traceFrameStages && frameCount < kFrameStageTraceLimit) {
+                spdlog::info("FRAME_STAGE {} surface-upload-start", frameCount);
+            }
             if (sparseSurfaceGpuResources.IsInitialized()) {
                 const bool useGpuSurfaceCulling = sparseSurfaceGpuResources.IsGpuCullEnabled();
                 const Simulation::SparseSurfaceCacheStats surfaceCacheStatsForUpload =
@@ -19155,7 +23462,7 @@ int RunSandbox(int argc, char* argv[]) {
                 const bool cullIntervalExpired =
                     useCpuSurfaceSnapshotCulling &&
                     (frameCount - sparseSurfaceLastCullFrame) >= sparseSurfaceCullInterval;
-                const bool needsSurfaceUpload = useGpuSurfaceCulling
+                bool needsSurfaceUpload = useGpuSurfaceCulling
                     ? (surfaceSerial != sparseSurfaceUploadedSerial ||
                        sparseSurfaceDeferredPayloadsLastUpload > 0u)
                     : (surfaceSerial != sparseSurfaceUploadedSerial ||
@@ -19164,13 +23471,32 @@ int RunSandbox(int argc, char* argv[]) {
                        cullLookaheadChanged ||
                        cullDirectionChanged ||
                        cullIntervalExpired);
+                const bool debugFreezeSurfaceUploadThisFrame =
+                    debugFreezeSurfaceUploadAfterFrame > 0u &&
+                    frameCount >= debugFreezeSurfaceUploadAfterFrame;
+                if (debugFreezeSurfaceUploadThisFrame) {
+                    needsSurfaceUpload = false;
+                    if (enableRuntimeLog && frameCount == debugFreezeSurfaceUploadAfterFrame) {
+                        spdlog::info(
+                            "PERF_SPARSE_SURFACE_UPLOAD_FREEZE frame={} serial={} uploadedSerial={} deferred={} cullCenterChanged={} cullLookaheadChanged={} cullDirectionChanged={} cullIntervalExpired={}",
+                            frameCount,
+                            surfaceSerial,
+                            sparseSurfaceUploadedSerial,
+                            sparseSurfaceDeferredPayloadsLastUpload,
+                            cullCenterChanged ? 1u : 0u,
+                            cullLookaheadChanged ? 1u : 0u,
+                            cullDirectionChanged ? 1u : 0u,
+                            cullIntervalExpired ? 1u : 0u);
+                    }
+                }
                 const bool surfaceUploadIntervalReady =
                     sparseSurfaceUploadedSerial == 0u ||
                     sparseSurfaceDeferredPayloadsLastUpload > 0u ||
                     frameCount >= sparseSurfaceLastUploadFrame + sparseSurfaceUploadMinIntervalFrames;
-                perfSparseSurfacePlanMs += ticksToMs(SDL_GetPerformanceCounter() - perfSparseStepStart);
-                perfSparseStepStart = SDL_GetPerformanceCounter();
-                if (needsSurfaceUpload && surfaceUploadIntervalReady) {
+            perfSparseSurfacePlanMs += ticksToMs(SDL_GetPerformanceCounter() - perfSparseStepStart);
+            perfSparseStepStart = SDL_GetPerformanceCounter();
+            sparseSurfaceGpuResources.SetDebugStampFaceUploads(debugSurfaceUploadPixels);
+            if (needsSurfaceUpload && surfaceUploadIntervalReady) {
                     Simulation::SparseSurfaceGpuSnapshot surfaceSnapshot;
                     Simulation::SparseSurfaceVisibilityConfig surfaceVisibility;
                     surfaceVisibility.enabled = useCpuSurfaceSnapshotCulling;
@@ -19367,6 +23693,7 @@ int RunSandbox(int argc, char* argv[]) {
                                 sparseSurfaceDeferredPayloadsLastUpload = surfaceTicket.deferredPayloadBricks;
                                 sparseSurfaceLookaheadVisibleLastUpload =
                                     surfaceSnapshot.lookaheadVisibleBricks;
+                                surfaceUploadCompleted = true;
                             } else {
                                 ++sparseSurfaceUploadRetriesLastFrame;
                             }
@@ -19377,7 +23704,65 @@ int RunSandbox(int argc, char* argv[]) {
                             spdlog::warn("Sparse surface GPU snapshot build failed");
                         }
                     }
+                    const bool surfaceUploadLogDue =
+                        enableRuntimeLog &&
+                        (perfSparseSurfaceSnapshotMs >= 1.0f ||
+                          perfSparseSurfaceStageMs >= 2.0f ||
+                          perfSparseSurfaceEmitMs >= 0.5f);
+                    if (surfaceUploadLogDue) {
+                        const SparseSurfaceGpuStats surfaceGpuStatsAfterUpload =
+                            sparseSurfaceGpuResources.GetStats();
+                        const Simulation::SparseSurfaceCacheStats surfaceCacheStatsAfterUpload =
+                            sparseVoxelWorld.GetSurfaceCache().GetStats();
+                        spdlog::info(
+                            "PERF_SPARSE_SURFACE_UPLOAD frame={} needs={} intervalReady={} completed={} dirtyAttempt={} fullCatchup={} overflow={} editing={} pendingDirty={} pendingRemoved={} stagedFaces={} stagedRanges={} stagedDraws={} activeDraws={} stagedRecords={} stagedClusters={} copyRegions={} dirtyCopied={} cleanSkipped={} deferred={} patch={}/{}/{} stagedMB={:.2f} metaRange={}{} metaDraw={}{} metaRec={}{} metaCluster={}{} copyBudget={}/{} residentPayload={} retry={} overflowLast={} timings=surfSnap/surfStage/surfEmit/surfExtract:{:.2f}/{:.2f}/{:.2f}/{:.2f}",
+                            frameCount,
+                            needsSurfaceUpload ? 1u : 0u,
+                            surfaceUploadIntervalReady ? 1u : 0u,
+                            surfaceUploadCompleted ? 1u : 0u,
+                            dirtyPayloadFastPathAttempted ? 1u : 0u,
+                            forceSparseSurfaceFullCatchup ? 1u : 0u,
+                            surfaceOverflowNeedsFullCatchup ? 1u : 0u,
+                            surfaceEditingActive ? 1u : 0u,
+                            surfaceCacheStatsAfterUpload.pendingGpuDirtyBricks,
+                            surfaceCacheStatsAfterUpload.pendingGpuRemovedBricks,
+                            surfaceGpuStatsAfterUpload.stagedFacesLastFrame,
+                            surfaceGpuStatsAfterUpload.stagedRangesLastFrame,
+                            surfaceGpuStatsAfterUpload.stagedDrawCommandsLastFrame,
+                            surfaceGpuStatsAfterUpload.activeDrawCommandsLastFrame,
+                            surfaceGpuStatsAfterUpload.stagedSurfaceRecordsLastFrame,
+                            surfaceGpuStatsAfterUpload.stagedSurfaceClustersLastFrame,
+                            surfaceGpuStatsAfterUpload.stagedFaceCopyRegionsLastFrame,
+                            surfaceGpuStatsAfterUpload.stagedDirtyPayloadBricksLastFrame,
+                            surfaceGpuStatsAfterUpload.skippedCleanPayloadBricksLastFrame,
+                            surfaceGpuStatsAfterUpload.deferredPayloadBricksLastFrame,
+                            surfaceGpuStatsAfterUpload.stagedPayloadPatchBricksLastFrame,
+                            surfaceGpuStatsAfterUpload.stagedPayloadPatchFacesLastFrame,
+                            surfaceGpuStatsAfterUpload.stagedPayloadPatchRegionsLastFrame,
+                            static_cast<double>(surfaceGpuStatsAfterUpload.stagedBytesLastFrame) /
+                                (1024.0 * 1024.0),
+                            surfaceGpuStatsAfterUpload.stagedRangeCopyRegionsLastFrame,
+                            surfaceGpuStatsAfterUpload.fullRangeTableUploadLastFrame ? "F" : "I",
+                            surfaceGpuStatsAfterUpload.stagedDrawCopyRegionsLastFrame,
+                            surfaceGpuStatsAfterUpload.fullDrawArgsUploadLastFrame ? "F" : "I",
+                            surfaceGpuStatsAfterUpload.stagedSurfaceRecordCopyRegionsLastFrame,
+                            surfaceGpuStatsAfterUpload.fullSurfaceRecordUploadLastFrame ? "F" : "I",
+                            surfaceGpuStatsAfterUpload.stagedSurfaceClusterCopyRegionsLastFrame,
+                            surfaceGpuStatsAfterUpload.fullSurfaceClusterUploadLastFrame ? "F" : "I",
+                            surfaceGpuStatsAfterUpload.payloadCopyRegionBudget,
+                            surfaceGpuStatsAfterUpload.payloadCopyFaceBudget,
+                            surfaceGpuStatsAfterUpload.residentPayloadBricks,
+                            sparseSurfaceUploadRetriesLastFrame,
+                            surfaceGpuStatsAfterUpload.uploadOverflowLastFrame ? 1u : 0u,
+                            perfSparseSurfaceSnapshotMs,
+                            perfSparseSurfaceStageMs,
+                            perfSparseSurfaceEmitMs,
+                            perfSparseSurfaceExtractMs);
+                    }
                 }
+            }
+            if (traceFrameStages && frameCount < kFrameStageTraceLimit) {
+                spdlog::info("FRAME_STAGE {} surface-upload-done", frameCount);
             }
             if (!exactRequestLifecycleTraces.empty()) {
                 for (ExactRequestLifecycleAuditTrace& trace : exactRequestLifecycleTraces) {
@@ -19621,6 +24006,59 @@ int RunSandbox(int argc, char* argv[]) {
             }
 
             if (!exactSurfaceNonCoverageAuditWritten &&
+                exactSurfaceNonCoverageGenerateMidUnderlaySamples &&
+                exactSurfaceNonCoverageAuditSamples.empty() &&
+                frameCount == exactSurfaceNonCoverageAuditFrame) {
+                const uint32_t generatedSamples =
+                    !exactSurfaceNonCoverageMidUnderlayPixels.empty()
+                        ? AppendMidUnderlayExactContractAuditSamplesForPixels(
+                            sparseClipmapTileCache,
+                            exactSurfaceNonCoverageMidUnderlayPixels,
+                            exactSurfaceNonCoverageAuditSamples,
+                            static_cast<uint32_t>(frameCount),
+                            cameraPos,
+                            cameraForward,
+                            cameraRight,
+                            cameraUp,
+                            fov,
+                            aspectRatio,
+                            window->GetWidth(),
+                            window->GetHeight(),
+                            sparseSurfaceRasterMaxDistance,
+                            sparseSurfaceRasterUseXzClip,
+                            sparseMidMeshNearExclusionDistance,
+                            sparseMidMeshMaxDistance,
+                            exactSurfaceNonCoverageMidUnderlayMaxSamples)
+                        : AppendMidUnderlayExactContractAuditSamples(
+                            sparseClipmapTileCache,
+                            exactSurfaceNonCoverageAuditSamples,
+                            static_cast<uint32_t>(frameCount),
+                            cameraPos,
+                            cameraForward,
+                            cameraRight,
+                            cameraUp,
+                            fov,
+                            aspectRatio,
+                            window->GetWidth(),
+                            window->GetHeight(),
+                            sparseSurfaceRasterMaxDistance,
+                            sparseSurfaceRasterUseXzClip,
+                            sparseMidMeshNearExclusionDistance,
+                            sparseMidMeshMaxDistance,
+                            exactSurfaceNonCoverageMidUnderlayMaxSamples,
+                            exactSurfaceNonCoverageMidUnderlayStride);
+                spdlog::info(
+                    "MID_UNDERLAY_EXACT_AUDIT generated frame={} samples={} source={} publicMax={:.0f} xzClip={} midMin={:.0f} midMax={:.0f}",
+                    frameCount,
+                    generatedSamples,
+                    !exactSurfaceNonCoverageMidUnderlayPixels.empty() ? "pixels" : "face_centers",
+                    sparseSurfaceRasterMaxDistance,
+                    sparseSurfaceRasterUseXzClip ? 1u : 0u,
+                    sparseMidMeshNearExclusionDistance,
+                    sparseMidMeshMaxDistance);
+            }
+
+            if (!exactSurfaceNonCoverageAuditWritten &&
                 !exactSurfaceNonCoverageAuditSamples.empty() &&
                 frameCount == exactSurfaceNonCoverageAuditFrame) {
                 std::error_code auditDirError;
@@ -19761,11 +24199,17 @@ int RunSandbox(int argc, char* argv[]) {
                         const float frontFacing = nearestFound
                             ? glm::dot(nearestNormal, -glm::normalize(nearestCenter - cameraPos))
                             : 0.0f;
+                        const glm::vec3 nearestCenterDelta = nearestCenter - cameraPos;
                         const float nearestCenterDistance = nearestFound
-                            ? glm::length(nearestCenter - cameraPos)
+                            ? glm::length(nearestCenterDelta)
+                            : 0.0f;
+                        const float nearestCenterSurfaceMetric = nearestFound
+                            ? (sparseSurfaceRasterUseXzClip
+                                ? glm::length(glm::vec2(nearestCenterDelta.x, nearestCenterDelta.z))
+                                : nearestCenterDistance)
                             : 0.0f;
                         const bool outsideRaster =
-                            nearestFound && nearestCenterDistance > sparseSurfaceRasterMaxDistance;
+                            nearestFound && nearestCenterSurfaceMetric > sparseSurfaceRasterMaxDistance;
                         const bool backfaceRejected = nearestFound && frontFacing < -0.0001f;
                         const bool depthOrOcclusionRejected =
                             nearestFound && nearestT >= sample.midDistance - 0.25f;
@@ -20160,6 +24604,9 @@ int RunSandbox(int argc, char* argv[]) {
                     sparseOwnershipPressureLevelActive = 0;
                 }
             }
+            if (traceFrameStages && frameCount < kFrameStageTraceLimit) {
+                spdlog::info("FRAME_STAGE {} optional-audits-done", frameCount);
+            }
         }
         if (gpuTimestampHeap) {
             commandList->EndQuery(gpuTimestampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, gpuTimestampBase + 1);
@@ -20171,6 +24618,9 @@ int RunSandbox(int argc, char* argv[]) {
         // into the 256x128x256 buffer each frame. This bypasses streaming so we
         // can validate copy/origin and rendering in isolation. Otherwise, use the
         // normal infinite chunk streaming path.
+        if (traceFrameStages && frameCount < kFrameStageTraceLimit) {
+            spdlog::info("FRAME_STAGE {} voxel-update-start", frameCount);
+        }
         if (useStaticChunkLayout) {
             perfPhaseStart = SDL_GetPerformanceCounter();
             voxelWorld->CopyStatic2x2Chunks(commandQueue->GetCommandQueue());
@@ -20221,6 +24671,9 @@ int RunSandbox(int argc, char* argv[]) {
             }
             perfChunkUpdateMs = ticksToMs(SDL_GetPerformanceCounter() - perfPhaseStart);
         }
+        if (traceFrameStages && frameCount < kFrameStageTraceLimit) {
+            spdlog::info("FRAME_STAGE {} voxel-update-done", frameCount);
+        }
 
         perfGapStart = SDL_GetPerformanceCounter();
         // Convert camera position into local 256^3-buffer coordinates. In static
@@ -20260,6 +24713,9 @@ int RunSandbox(int argc, char* argv[]) {
         const bool sparseGroundQueryNeeded = gameplayInputEnabled && !flightMode;
         const bool brushInputActive = brushController.IsPainting() || brushController.IsErasing();
         glm::vec3 downDir = glm::vec3(0, -1, 0);
+        if (traceFrameStages && frameCount < kFrameStageTraceLimit) {
+            spdlog::info("FRAME_STAGE {} raycast-record-start", frameCount);
+        }
         if (sparseGroundQueryNeeded &&
             sparseRuntimeTestMode &&
             sparseGpuResources.IsInitialized() &&
@@ -20304,9 +24760,18 @@ int RunSandbox(int argc, char* argv[]) {
         } else {
             physicsDispatcher->DispatchBrushRaycast(commandList.Get(), *voxelWorld, brushRayOriginWorld, rayDir);
         }
+        if (traceFrameStages && frameCount < kFrameStageTraceLimit) {
+            spdlog::info("FRAME_STAGE {} raycast-record-done", frameCount);
+        }
 
         // Begin frame - transitions back buffer, sets render target, viewport, etc.
+        if (traceFrameStages && frameCount < kFrameStageTraceLimit) {
+            spdlog::info("FRAME_STAGE {} renderer-begin-start", frameCount);
+        }
         renderer->BeginFrame(commandList.Get(), frameIndex);
+        if (traceFrameStages && frameCount < kFrameStageTraceLimit) {
+            spdlog::info("FRAME_STAGE {} renderer-begin-done", frameCount);
+        }
         const bool sparseStartupPublicRenderHeld = sparseStartupPublicRenderHeldThisFrame;
         if (sparseStartupPublicRenderHeld &&
             enableRuntimeLog &&
@@ -20812,6 +25277,20 @@ int RunSandbox(int argc, char* argv[]) {
                     sparsePhysicsRuntimeDecision);
             sparsePhysicsFrameBrickBudget = sparsePhysicsBudgets.brickBudget;
             sparsePhysicsFrameMoveBudget = sparsePhysicsBudgets.moveBudget;
+            // PHYSICS FLOOR (Loop 92): the frame-pressure scaler cut the physics
+            // budget to ~2 bricks/frame exactly while the player paints (strokes
+            // raise pressure), starving the falling sand/water sim of the very
+            // work the brush creates -- painted material looked inert (measured:
+            // 6 total moved frames in a full sand-painting capture). The sim is
+            // microseconds per brick; guarantee the base budget whenever hot
+            // (edit-driven) physics work is queued.
+            if (preSparsePhysicsStats.physicsHotCandidateBricks > 0u ||
+                preSparsePhysicsStats.physicsCandidateBricks > 0u) {
+                sparsePhysicsFrameBrickBudget = std::max(
+                    sparsePhysicsFrameBrickBudget, sparsePhysicsBrickBudget);
+                sparsePhysicsFrameMoveBudget = std::max(
+                    sparsePhysicsFrameMoveBudget, sparsePhysicsMoveBudget);
+            }
         }
         sparsePhysicsBrickBudgetLastFrame = sparsePhysicsFrameBrickBudget;
         sparsePhysicsMoveBudgetLastFrame = sparsePhysicsFrameMoveBudget;
@@ -21411,7 +25890,17 @@ int RunSandbox(int argc, char* argv[]) {
             std::array<glm::vec3, 192> stampWorldPositions = {};
             uint32_t stampCount = 0;
             const float brushRadius = std::max(brushController.GetRadius(), 1.0f);
-            const float stampSpacing = std::max(1.0f, brushRadius * 0.45f);
+            // Loop 103 addendum: wider large-radius spacing (65 vs 45 pct) was
+            // A/B-REFUTED (control won both pairs). The 10.87/11.69 fast runs
+            // appear in ANY config — the heavy-edit lane is BIMODAL across
+            // identical-config runs (regime bifurcation, under investigation).
+            // Env knob kept at the old default for future experiments.
+            static const float sparseBrushStampSpacingLargeFactor =
+                static_cast<float>(ReadUIntEnv(
+                    "VENPOD_SPARSE_BRUSH_STAMP_SPACING_LARGE_PCT", 45u)) * 0.01f;
+            const float stampSpacingFactor =
+                brushRadius >= 10.0f ? sparseBrushStampSpacingLargeFactor : 0.45f;
+            const float stampSpacing = std::max(1.0f, brushRadius * stampSpacingFactor);
             if (buildStrokeState.hasLastBrushWorldPosition) {
                 const glm::vec3 segment = brushPlacementWorld - buildStrokeState.lastBrushWorldPosition;
                 const float segmentLength = glm::length(segment);
@@ -21445,6 +25934,30 @@ int RunSandbox(int argc, char* argv[]) {
             if (strictResidentGpuBrushFrame && stampCount > 1u) {
                 stampWorldPositions[0] = stampWorldPositions[stampCount - 1u];
                 stampCount = 1u;
+            }
+            // Apply-cadence throttle (Loop 103): at large radii the per-frame
+            // stamp churn is the measured heavy-edit p50 driver — every
+            // downstream lane (extract/upload/publish/invalidate/physics wake)
+            // reprocesses the same ~60 bricks each frame. Commit big-brush
+            // strokes every Nth frame instead: skipped frames leave
+            // buildStrokeState.lastBrushWorldPosition untouched (the post-loop
+            // update only fires on accepted stamps), so the next applied frame
+            // path-steps stamps across the WHOLE gap — the stroke stays
+            // continuous, it just lands in N-frame segments (~20ms at 100fps).
+            // DEFAULT 1 (off): cadence 2 A/B'd BIMODAL — best-ever 10.87/7 when
+            // the doubled apply batch fits the budget windows, worst-ever
+            // 16.2/270 when it crosses them (Loop 103). The potential is proven;
+            // a SMOOTH churn cut (stamp-rate cap / spacing scaling) is the
+            // shippable variant. Env opt-in kept for experiments.
+            static const uint32_t sparseBrushApplyCadence =
+                std::max(1u, ReadUIntEnv("VENPOD_SPARSE_BRUSH_APPLY_CADENCE", 1u));
+            static const float sparseBrushApplyCadenceMinRadius =
+                static_cast<float>(ReadUIntEnv(
+                    "VENPOD_SPARSE_BRUSH_APPLY_CADENCE_RADIUS_TENTHS", 100u)) * 0.1f;
+            if (sparseBrushApplyCadence > 1u &&
+                brushRadius >= sparseBrushApplyCadenceMinRadius &&
+                (frameCount % static_cast<uint64_t>(sparseBrushApplyCadence)) != 0ull) {
+                stampCount = 0u;
             }
 
             uint32_t submittedBrushStamps = 0;
@@ -21827,8 +26340,11 @@ int RunSandbox(int argc, char* argv[]) {
             if (smokeInputActive) {
                 ++sparseBrushPaintSmokeActiveFrames;
                 const uint64_t paintFrame = frameCount - sparseBrushPaintSmokeStartFrame;
-                const uint32_t paintCase =
+                uint32_t paintCase =
                     static_cast<uint32_t>((paintFrame / 45ull) % kSparseBrushPaintSmokeCaseCount);
+                if (sparseBrushPaintSmokeForcedCase < kSparseBrushPaintSmokeCaseCount) {
+                    paintCase = sparseBrushPaintSmokeForcedCase;
+                }
                 sparseBrushPaintSmokeCaseFrames[paintCase]++;
                 sparseBrushPaintSmokeCaseQueued[paintCase] += sparseBrushFeedbackQueuedLastFrame;
                 if (enableSparseBrushPaintMovingSmoke && sparseBrushFeedbackQueuedLastFrame > 0u) {
@@ -21858,6 +26374,10 @@ int RunSandbox(int argc, char* argv[]) {
             sparseBrushPaintSmokeResidencyRequests += sparseBrushStrictResidentRequestsThisFrame;
             const uint32_t settleFrame = sparseBrushPaintSmokeEndFrame + 180u;
             if (!sparseBrushPaintSmokePassed && frameCount >= settleFrame) {
+                const uint32_t requiredPaintCases =
+                    sparseBrushPaintSmokeForcedCase < kSparseBrushPaintSmokeCaseCount
+                        ? 1u
+                        : kSparseBrushPaintSmokeCaseCount;
                 uint32_t coveredPaintCases = 0;
                 for (uint32_t caseIndex = 0; caseIndex < kSparseBrushPaintSmokeCaseCount; ++caseIndex) {
                     if (sparseBrushPaintSmokeCaseFrames[caseIndex] > 0u &&
@@ -21874,7 +26394,7 @@ int RunSandbox(int argc, char* argv[]) {
                     sparseBrushPaintSmokeMissingHints == 0u &&
                     sparseBrushPaintSmokeOverflow == 0u &&
                     sparseBrushPaintSmokeDeltaMismatches == 0u &&
-                    coveredPaintCases == kSparseBrushPaintSmokeCaseCount &&
+                    coveredPaintCases >= requiredPaintCases &&
                     (!enableSparseBrushPaintMovingSmoke ||
                         sparseBrushPaintSmokePathCells.size() >= sparseBrushPaintSmokeMinPathCells) &&
                     (!enableSparseBrushPaintNonresidentSmoke ||
@@ -21895,7 +26415,7 @@ int RunSandbox(int argc, char* argv[]) {
                         sparseBrushPaintSmokeOverflow,
                         sparseBrushPaintSmokeDeltaMismatches,
                         coveredPaintCases,
-                        kSparseBrushPaintSmokeCaseCount,
+                        requiredPaintCases,
                         sparseBrushPaintSmokeCaseQueued[0],
                         sparseBrushPaintSmokeCaseQueued[1],
                         sparseBrushPaintSmokeCaseQueued[2],
@@ -21920,7 +26440,7 @@ int RunSandbox(int argc, char* argv[]) {
                         sparseBrushPaintSmokeOverflow,
                         sparseBrushPaintSmokeDeltaMismatches,
                         coveredPaintCases,
-                        kSparseBrushPaintSmokeCaseCount,
+                        requiredPaintCases,
                         sparseBrushPaintSmokeCaseQueued[0],
                         sparseBrushPaintSmokeCaseQueued[1],
                         sparseBrushPaintSmokeCaseQueued[2],
@@ -22129,7 +26649,8 @@ int RunSandbox(int argc, char* argv[]) {
                     static_cast<uint64_t>(sparseSurfaceRasterPromotionFeedbackMaxAge);
             const bool highAltitudeActualUnsafeRepairPressure =
                 shaderUnsafeFeedbackRecent &&
-                sparseShaderUnsafeFeedbackUnsafePixelsLastFrame > 0u;
+                (sparseShaderUnsafeFeedbackUnsafePixelsLastFrame > 0u ||
+                 sparseShaderUnsafeFeedbackContractNonReadyLastFrame > 0u);
             const bool highAltitudeLodCarriesPublicView =
                 sparseTerrainScreenCriticalLodThrottleMinAltitude > 0u &&
                 surfacePromotionAltitudeAboveTerrain >=
@@ -22458,7 +26979,148 @@ int RunSandbox(int argc, char* argv[]) {
         }
         cameraParams.surfaceRasterMaxDistance =
             enableSparseSurfaceRaster ? sparseSurfaceRasterRenderMaxDistance : 0.0f;
-        cameraParams.debugMode = sparseRaymarchDebugMode;
+        cameraParams.publicSurfaceRasterMaxDistance = cameraParams.surfaceRasterMaxDistance;
+        cameraParams.surfaceRasterUseXzClip = sparseSurfaceRasterUseXzClip;
+        const uint32_t effectiveSparseRaymarchDebugMode = debugSurfaceHandoffPixels
+            ? debugSurfaceHandoffOverlayDebugMode(debugSurfaceHandoffOverlayMode)
+            : sparseRaymarchDebugMode;
+        cameraParams.debugMode = effectiveSparseRaymarchDebugMode;
+
+        std::unordered_set<Simulation::BrickCoord, Simulation::BrickCoordHash>
+            terrainOwnershipMidTilesOwnedByExact;
+        std::unordered_set<Simulation::BrickCoord, Simulation::BrickCoordHash>
+            terrainOwnershipExactBricksBlockedByMid;
+        std::unordered_map<Simulation::BrickCoord, float, Simulation::BrickCoordHash>
+            terrainOwnershipExactBrickDrawFraction;
+        ExactBrickOwnershipResolveStats terrainOwnershipStats;
+        const bool terrainOwnershipActiveThisFrame =
+            terrainOwnershipContract &&
+            enableSparseSurfaceRaster &&
+            enableSparseMidMesh &&
+            sparseClipmapTileCacheReady;
+        cameraParams.terrainOwnershipContractActive = terrainOwnershipActiveThisFrame;
+        if (terrainOwnershipActiveThisFrame) {
+            cameraParams.surfaceRasterMaxDistance =
+                std::max(cameraParams.surfaceRasterMaxDistance, sparseSurfaceRasterMaxDistance);
+            cameraParams.publicSurfaceRasterMaxDistance = cameraParams.surfaceRasterMaxDistance;
+            ResolveExactBrickOwnership(
+                sparseVoxelWorld.GetSurfaceCache(),
+                sparseSurfaceGpuResources,
+                renderCameraPos,
+                cameraForward,
+                cameraRight,
+                cameraUp,
+                fov,
+                aspectRatio,
+                window->GetHeight(),
+                cameraParams.surfaceRasterMaxDistance,
+                sparseSurfaceRasterUseXzClip,
+                terrainOwnershipVisiblePadding,
+                terrainOwnershipFarSafeSwapDistance,
+                terrainOwnershipSubpixelThreshold,
+                terrainOwnershipMaxHoldFrames,
+                terrainOwnershipDitherFrames,
+                terrainOwnershipDissolveFrames,
+                terrainOwnershipInstantRecommitWindow,
+                frameCount,
+                terrainOwnershipByExactBrick,
+                terrainOwnershipExactBricksBlockedByMid,
+                terrainOwnershipExactBrickDrawFraction,
+                terrainOwnershipStats);
+            if (enableRuntimeLog &&
+                (frameCount % static_cast<uint64_t>(terrainOwnershipLogInterval)) == 0ull) {
+                spdlog::info(
+                    "TERRAIN_OWNERSHIP frame={} active=1 displayR={:.0f} exactBricks={} ready={} "
+                    "exactOwned={} heldMid={} visible={} safe={} dissolving={} dissolveStart={} "
+                    "dissolveCommit={} instantRecommit={} inViewExactBlocked={} "
+                    "midToExact={} exactToMid={} blockedDraws={} states={} pruned={} "
+                    "filters=midExact:{} exactBlocked:{} fractions:{}",
+                    frameCount,
+                    cameraParams.surfaceRasterMaxDistance,
+                    terrainOwnershipStats.bricksConsidered,
+                    terrainOwnershipStats.bricksReady,
+                    terrainOwnershipStats.exactOwned,
+                    terrainOwnershipStats.heldMid,
+                    terrainOwnershipStats.visible,
+                    terrainOwnershipStats.safe,
+                    terrainOwnershipStats.dissolving,
+                    terrainOwnershipStats.dissolveStarted,
+                    terrainOwnershipStats.dissolveCommits,
+                    terrainOwnershipStats.instantRecommits,
+                    terrainOwnershipStats.inViewExactBlocked,
+                    terrainOwnershipStats.midToExactCommits,
+                    terrainOwnershipStats.exactToMidDemotes,
+                    terrainOwnershipStats.blockedDraws,
+                    static_cast<uint32_t>(std::min<size_t>(
+                        terrainOwnershipByExactBrick.size(),
+                        static_cast<size_t>(std::numeric_limits<uint32_t>::max()))),
+                    terrainOwnershipStats.prunedStates,
+                    static_cast<uint32_t>(terrainOwnershipMidTilesOwnedByExact.size()),
+                    static_cast<uint32_t>(terrainOwnershipExactBricksBlockedByMid.size()),
+                    static_cast<uint32_t>(terrainOwnershipExactBrickDrawFraction.size()));
+            }
+        }
+
+        if (debugExactCoverage &&
+            enableRuntimeLog &&
+            enableSparseSurfaceRaster &&
+            (frameCount % static_cast<uint64_t>(debugExactCoverageInterval)) == 0ull) {
+            const ExactCoverageAuditStats exactCoverage =
+                AuditExactCoverageForMidTiles(
+                    sparseClipmapTileCache,
+                    sparseVoxelWorld.GetSurfaceCache(),
+                    sparseSurfaceGpuResources,
+                    renderCameraPos,
+                    sparseSurfaceRasterMaxDistance,
+                    cameraParams.surfaceRasterMaxDistance,
+                    sparseSurfaceRasterUseXzClip,
+                    debugExactCoverageMaxTiles,
+                    debugExactCoverageMaxBricksPerTile);
+            const float ringComplete =
+                exactCoverage.tilesTotal > 0u
+                    ? static_cast<float>(exactCoverage.tilesReady) /
+                        static_cast<float>(exactCoverage.tilesTotal)
+                    : 1.0f;
+            const float nearestHole =
+                exactCoverage.nearestHoleDistance == std::numeric_limits<float>::max()
+                    ? -1.0f
+                    : exactCoverage.nearestHoleDistance;
+            spdlog::info(
+                "EXACT_COVERAGE frame={} advertisedR={:.0f} renderR={:.0f} xzClip={} "
+                "tilesReady={}/{} ringComplete={:.3f} nearestHole={:.0f} "
+                "nearestTile=({},{},{}) nearestExact=({},{},{}) exactBricksReady={}/{} "
+                "reasons=notKnown:{} cpuNoFaces:{} gpuNotPresent:{} gpuPayload:{} "
+                "gpuRecord:{} gpuDraw:{} gpuRange:{} gpuFaceMismatch:{} skippedTiles:{} "
+                "cappedTiles:{} maxTiles={} maxBricksPerTile={}",
+                frameCount,
+                sparseSurfaceRasterMaxDistance,
+                cameraParams.surfaceRasterMaxDistance,
+                sparseSurfaceRasterUseXzClip ? 1u : 0u,
+                exactCoverage.tilesReady,
+                exactCoverage.tilesTotal,
+                ringComplete,
+                nearestHole,
+                exactCoverage.nearestHoleTile.x,
+                exactCoverage.nearestHoleTile.y,
+                exactCoverage.nearestHoleTile.z,
+                exactCoverage.nearestHoleExact.x,
+                exactCoverage.nearestHoleExact.y,
+                exactCoverage.nearestHoleExact.z,
+                exactCoverage.exactBricksReady,
+                exactCoverage.exactBricksTotal,
+                exactCoverage.notSurfaceKnown,
+                exactCoverage.cpuNoFaces,
+                exactCoverage.gpuNotPresent,
+                exactCoverage.gpuPayloadMissing,
+                exactCoverage.gpuRecordMissing,
+                exactCoverage.gpuDrawMissing,
+                exactCoverage.gpuRangeMissing,
+                exactCoverage.gpuFaceCountMismatch,
+                exactCoverage.tilesSkipped,
+                exactCoverage.tilesCapped,
+                debugExactCoverageMaxTiles,
+                debugExactCoverageMaxBricksPerTile);
+        }
 
         // Build brush preview params from GPU raycast result (NEW!)
         Graphics::Renderer::BrushPreview brushPreview = {};
@@ -23164,6 +27826,7 @@ int RunSandbox(int argc, char* argv[]) {
             sparseBackendActiveMaskThisFrame |= kBackendPipeSurfaceRaster;
             const auto& sparseSurfaceStats = sparseSurfaceGpuResources.GetStats();
             const bool useSparseSurfaceGpuCull =
+                !terrainOwnershipActiveThisFrame &&
                 sparseSurfaceGpuResources.IsGpuCullEnabled() &&
                 sparseSurfaceStats.uploadedSurfaceRecords > 0;
             bool sparseSurfaceGpuCullReady = false;
@@ -23191,22 +27854,73 @@ int RunSandbox(int argc, char* argv[]) {
                 enableSparseSurfaceIndirect &&
                 sparseSurfaceStats.uploadedDrawCommands > 0 &&
                 sparseSurfaceGpuResources.DrawArgsResource() != nullptr;
+            ID3D12Resource* sparseSurfaceDrawArgsResource =
+                useSparseSurfaceIndirect ? sparseSurfaceGpuResources.DrawArgsResource() : nullptr;
+            uint32_t sparseSurfaceDrawArgCount =
+                useSparseSurfaceIndirect
+                    ? (sparseSurfaceGpuCullReady
+                        ? sparseSurfaceStats.maxDrawCommands
+                        : sparseSurfaceStats.uploadedDrawCommands)
+                    : 0u;
+            ID3D12Resource* sparseSurfaceDrawCountResource =
+                (useSparseSurfaceIndirect && sparseSurfaceGpuCullReady)
+                    ? sparseSurfaceGpuResources.DrawCountResource()
+                    : nullptr;
+            uint32_t terrainOwnershipExactExcluded = 0u;
+            uint32_t terrainOwnershipExactCommands = 0u;
+            uint32_t terrainOwnershipExactPartial = 0u;
+            if (terrainOwnershipActiveThisFrame &&
+                useSparseSurfaceIndirect &&
+                (!terrainOwnershipExactBricksBlockedByMid.empty() ||
+                 !terrainOwnershipExactBrickDrawFraction.empty())) {
+                if (sparseSurfaceGpuResources.BuildFallbackDrawArgsExcluding(
+                        commandList.Get(),
+                        terrainOwnershipExactBricksBlockedByMid,
+                        &terrainOwnershipExactExcluded,
+                        &terrainOwnershipExactCommands,
+                        &terrainOwnershipExactBrickDrawFraction,
+                        &terrainOwnershipExactPartial)) {
+                    sparseSurfaceDrawArgsResource =
+                        sparseSurfaceGpuResources.FallbackDrawArgsResource();
+                    sparseSurfaceDrawArgCount = terrainOwnershipExactCommands;
+                    sparseSurfaceDrawCountResource = nullptr;
+                } else if (enableRuntimeLog) {
+                    spdlog::warn(
+                        "TERRAIN_OWNERSHIP_EXACT_FILTER_FAILED frame={} blockedBricks={} dissolving={}",
+                        frameCount,
+                        static_cast<uint32_t>(
+                            terrainOwnershipExactBricksBlockedByMid.size()),
+                        static_cast<uint32_t>(
+                            terrainOwnershipExactBrickDrawFraction.size()));
+                }
+            }
+            if (terrainOwnershipActiveThisFrame &&
+                enableRuntimeLog &&
+                (frameCount % static_cast<uint64_t>(terrainOwnershipLogInterval)) == 0ull) {
+                spdlog::info(
+                    "TERRAIN_OWNERSHIP_EXACT_FILTER frame={} blockedBricks={} excludedDraws={} "
+                    "dissolvingBricks={} partialDraws={} commands={}",
+                    frameCount,
+                    static_cast<uint32_t>(terrainOwnershipExactBricksBlockedByMid.size()),
+                    terrainOwnershipExactExcluded,
+                    static_cast<uint32_t>(terrainOwnershipExactBrickDrawFraction.size()),
+                    terrainOwnershipExactPartial,
+                    terrainOwnershipExactCommands);
+            }
             renderer->RenderSparseSurfaceFaces(
                 commandList.Get(),
                 sparseNearField.surfaceFacesSRV,
                 voxelWorld->GetPaletteSRV(),
                 sparseNearField.surfaceFaceCount,
                 cameraParams,
-                useSparseSurfaceIndirect ? sparseSurfaceGpuResources.DrawArgsResource() : nullptr,
-                useSparseSurfaceIndirect
-                    ? (sparseSurfaceGpuCullReady ? sparseSurfaceStats.maxDrawCommands : sparseSurfaceStats.uploadedDrawCommands)
-                    : 0u,
-                (useSparseSurfaceIndirect && sparseSurfaceGpuCullReady)
-                    ? sparseSurfaceGpuResources.DrawCountResource()
-                    : nullptr,
+                sparseSurfaceDrawArgsResource,
+                sparseSurfaceDrawArgCount,
+                sparseSurfaceDrawCountResource,
                 &sparseSurfaceGpuResources.VertexIdBufferView(),
                 &sparseSurfaceGpuResources.IndexBufferView(),
                 sparseSurfaceGpuResources.VertexIdCapacityFaces(),
+                sparseSurfaceStats.uploadedSurfaceRecords,
+                sparseSurfaceStats.uploadedSerial,
                 &sparseSurfaceGpuResources.SurfaceRecordSRV(),
                 &sparseSurfaceGpuResources.SurfaceClusterSRV(),
                 cameraParams.renderOwnershipStatsEnabled ? &sparseNearField.renderOwnershipUAV : nullptr,
@@ -23215,7 +27929,8 @@ int RunSandbox(int argc, char* argv[]) {
                 &sparseNearField.occupancySRV,
                 &sparseNearField.pageGenerationSRV,
                 sparseNearField.maxBrickPages,
-                sparseNearField.pageTableCapacity);
+                sparseNearField.pageTableCapacity,
+                1u);
             if (sparseSurfaceGpuCullReady) {
                 sparseSurfaceGpuResources.QueueGpuCullStatsReadback(
                     commandList.Get(),
@@ -23233,7 +27948,24 @@ int RunSandbox(int argc, char* argv[]) {
                 return;
             }
             auto midMeshCamera = cameraParams;
+            const float publicExactMidExclusionDistance =
+                (sparseMidMeshExcludePublicExact &&
+                 !terrainOwnershipActiveThisFrame &&
+                 enableSparseSurfaceRaster)
+                    ? cameraParams.surfaceRasterMaxDistance
+                    : 0.0f;
+            midMeshCamera.surfaceRasterMinDistance =
+                std::max(sparseMidMeshNearExclusionDistance, publicExactMidExclusionDistance);
             midMeshCamera.surfaceRasterMaxDistance = sparseMidMeshMaxDistance;
+            if (enableRuntimeLog && (frameCount % 20ull) == 0ull) {
+                spdlog::info(
+                    "MIDMESH_HANDOFF frame={} promoted={} exactMax={:.0f} midMin={:.0f} midMax={:.0f}",
+                    frameCount,
+                    sparseSurfaceRasterPromotedForRender ? 1u : 0u,
+                    cameraParams.surfaceRasterMaxDistance,
+                    midMeshCamera.surfaceRasterMinDistance,
+                    midMeshCamera.surfaceRasterMaxDistance);
+            }
             // P1.5: with the range allocator on, faces live in non-contiguous range slots,
             // so the draw MUST be indirect (per-brick draw args) - a linear face draw would
             // read the gaps. Without it, the simple contiguous linear draw.
@@ -23241,13 +27973,55 @@ int RunSandbox(int argc, char* argv[]) {
                 sparseMidMeshIncrementalUpload &&
                 sparseMidMeshGpuResources.DrawArgsResource() != nullptr &&
                 midMeshStats.uploadedDrawCommands > 0u;
+            ID3D12Resource* midMeshDrawArgsResource =
+                useMidMeshIndirect ? sparseMidMeshGpuResources.DrawArgsResource() : nullptr;
+            uint32_t midMeshDrawArgCount =
+                useMidMeshIndirect ? midMeshStats.uploadedDrawCommands : 0u;
+            uint32_t terrainOwnershipMidExcluded = 0u;
+            uint32_t terrainOwnershipMidCommands = 0u;
+            if (terrainOwnershipActiveThisFrame &&
+                useMidMeshIndirect &&
+                !terrainOwnershipMidTilesOwnedByExact.empty()) {
+                if (sparseMidMeshGpuResources.BuildFallbackDrawArgsExcluding(
+                        commandList.Get(),
+                        terrainOwnershipMidTilesOwnedByExact,
+                        &terrainOwnershipMidExcluded,
+                        &terrainOwnershipMidCommands)) {
+                    midMeshDrawArgsResource =
+                        sparseMidMeshGpuResources.FallbackDrawArgsResource();
+                    midMeshDrawArgCount = terrainOwnershipMidCommands;
+                } else if (enableRuntimeLog) {
+                    spdlog::warn(
+                        "TERRAIN_OWNERSHIP_MID_FILTER_FAILED frame={} exactOwnedMidTiles={}",
+                        frameCount,
+                        static_cast<uint32_t>(
+                            terrainOwnershipMidTilesOwnedByExact.size()));
+                }
+            }
+            if (terrainOwnershipActiveThisFrame &&
+                enableRuntimeLog &&
+                (frameCount % static_cast<uint64_t>(terrainOwnershipLogInterval)) == 0ull) {
+                spdlog::info(
+                    "TERRAIN_OWNERSHIP_MID_FILTER frame={} exactOwnedMidTiles={} excludedDraws={} commands={}",
+                    frameCount,
+                    static_cast<uint32_t>(terrainOwnershipMidTilesOwnedByExact.size()),
+                    terrainOwnershipMidExcluded,
+                    terrainOwnershipMidCommands);
+            }
             bool useGpuMidMeshDraw = false;
             bool useGpuMidMeshDirectDraw = false;
             uint32_t gpuMidMeshFallbackExcluded = 0u;
             uint32_t gpuMidMeshFallbackCommands = 0u;
             uint32_t gpuMidMeshCopiedTiles = 0u;
             uint32_t gpuMidMeshCopiedFaces = 0u;
-            if (sparseMidMeshGpuDrawDirect &&
+            // The ownership contract never filters MID draws (mid is the
+            // unconditional fallback; only EXACT draws are gated per brick),
+            // so the GPU mid-mesh direct-draw lane stays enabled under the
+            // contract. Disabling it here made GPU-extracted tiles without a
+            // landed CPU copy vanish - transient mid gaps near the camera.
+            const bool sparseMidMeshGpuDrawForThisPass = sparseMidMeshGpuDraw;
+            if (sparseMidMeshGpuDrawForThisPass &&
+                sparseMidMeshGpuDrawDirect &&
                 !sparseMidMeshGpuDrawPendingBySlot.empty()) {
                 const uint64_t completedFence =
                     midMeshGpuExtractResources.ProductionQueueCompletedFenceValue();
@@ -23297,7 +28071,7 @@ int RunSandbox(int argc, char* argv[]) {
                     sparseMidMeshGpuDrawPendingBySlot.erase(slot);
                 }
             }
-            if (sparseMidMeshGpuDraw &&
+            if (sparseMidMeshGpuDrawForThisPass &&
                 useMidMeshIndirect &&
                 midMeshGpuExtractResources.B13aReady() &&
                 midMeshGpuExtractResources.ProductionFaceBufferResource() != nullptr &&
@@ -23420,7 +28194,7 @@ int RunSandbox(int argc, char* argv[]) {
                     }
                 }
             }
-            if (enableRuntimeLog && sparseMidMeshGpuDraw) {
+            if (enableRuntimeLog && sparseMidMeshGpuDrawForThisPass) {
                 spdlog::info(
                     "GPU_MIDMESH_DRAW frame={} enabled={} direct={} compactCopiedTiles={} "
                     "compactCopiedFaces={} committedCoords={} fallbackExcluded={} "
@@ -23447,6 +28221,8 @@ int RunSandbox(int argc, char* argv[]) {
                     &sparseMidMeshGpuResources.VertexIdBufferView(),
                     &sparseMidMeshGpuResources.IndexBufferView(),
                     sparseMidMeshGpuResources.VertexIdCapacityFaces(),
+                    0u,
+                    0u,
                     nullptr,
                     nullptr,
                     cameraParams.renderOwnershipStatsEnabled ? &sparseNearField.renderOwnershipUAV : nullptr,
@@ -23455,7 +28231,8 @@ int RunSandbox(int argc, char* argv[]) {
                     &sparseNearField.occupancySRV,
                     &sparseNearField.pageGenerationSRV,
                     sparseNearField.maxBrickPages,
-                    sparseNearField.pageTableCapacity);
+                    sparseNearField.pageTableCapacity,
+                    2u);
                 if (gpuMidMeshFallbackCommands > 0u) {
                     renderer->RenderSparseSurfaceFaces(
                         commandList.Get(),
@@ -23469,6 +28246,8 @@ int RunSandbox(int argc, char* argv[]) {
                         &sparseMidMeshGpuResources.VertexIdBufferView(),
                         &sparseMidMeshGpuResources.IndexBufferView(),
                         sparseMidMeshGpuResources.VertexIdCapacityFaces(),
+                        midMeshStats.uploadedSurfaceRecords,
+                        midMeshStats.uploadedSerial,
                         &sparseMidMeshGpuResources.SurfaceRecordSRV(),
                         &sparseMidMeshGpuResources.SurfaceClusterSRV(),
                         cameraParams.renderOwnershipStatsEnabled ? &sparseNearField.renderOwnershipUAV : nullptr,
@@ -23477,7 +28256,8 @@ int RunSandbox(int argc, char* argv[]) {
                         &sparseNearField.occupancySRV,
                         &sparseNearField.pageGenerationSRV,
                         sparseNearField.maxBrickPages,
-                        sparseNearField.pageTableCapacity);
+                        sparseNearField.pageTableCapacity,
+                        2u);
                 }
                 return;
             }
@@ -23487,12 +28267,14 @@ int RunSandbox(int argc, char* argv[]) {
                 voxelWorld->GetPaletteSRV(),
                 midMeshStats.uploadedFaces,
                 midMeshCamera,
-                useMidMeshIndirect ? sparseMidMeshGpuResources.DrawArgsResource() : nullptr,
-                useMidMeshIndirect ? midMeshStats.uploadedDrawCommands : 0u,
+                midMeshDrawArgsResource,
+                midMeshDrawArgCount,
                 nullptr,
                 &sparseMidMeshGpuResources.VertexIdBufferView(),
                 &sparseMidMeshGpuResources.IndexBufferView(),
                 sparseMidMeshGpuResources.VertexIdCapacityFaces(),
+                midMeshStats.uploadedSurfaceRecords,
+                midMeshStats.uploadedSerial,
                 &sparseMidMeshGpuResources.SurfaceRecordSRV(),
                 &sparseMidMeshGpuResources.SurfaceClusterSRV(),
                 cameraParams.renderOwnershipStatsEnabled ? &sparseNearField.renderOwnershipUAV : nullptr,
@@ -23501,13 +28283,247 @@ int RunSandbox(int argc, char* argv[]) {
                 &sparseNearField.occupancySRV,
                 &sparseNearField.pageGenerationSRV,
                 sparseNearField.maxBrickPages,
-                sparseNearField.pageTableCapacity);
+                sparseNearField.pageTableCapacity,
+                2u);
+            const uint32_t topologyFrame =
+                static_cast<uint32_t>(frameCount);
+            const bool packedSampleFrameRequested =
+                debugMidMeshTopology &&
+                debugMidMeshTopologyRawCount != 0u &&
+                topologyFrame >= debugMidMeshTopologyRawStartFrame &&
+                ((topologyFrame - debugMidMeshTopologyRawStartFrame) %
+                    debugMidMeshTopologyRawIntervalFrames) == 0u &&
+                ((topologyFrame - debugMidMeshTopologyRawStartFrame) /
+                    debugMidMeshTopologyRawIntervalFrames) <
+                    debugMidMeshTopologyRawCount &&
+                topologyFrame != debugMidMeshTopologyDropReadbackFrame;
+            if (packedSampleFrameRequested) {
+                spdlog::info(
+                    "MIDMESH_TOPOLOGY_CAMERA frame={} "
+                    "pos=({:.9g},{:.9g},{:.9g}) yaw={:.9g} pitch={:.9g}",
+                    topologyFrame,
+                    cameraPos.x,
+                    cameraPos.y,
+                    cameraPos.z,
+                    cameraYaw,
+                    cameraPitch);
+            }
+            if (packedSampleFrameRequested &&
+                sparseMidMeshPackedSampleFramesWritten.insert(
+                    topologyFrame).second) {
+                constexpr uint32_t packedSampleSchema = 2u;
+                constexpr uint32_t packedSampleHeaderBytes = 48u;
+                constexpr uint32_t packedSampleRecordBytes = 88u;
+                constexpr uint32_t packedSampleStride = 4u;
+                const uint32_t sampleSide =
+                    sparseClipmapConfig.tileSampleSide;
+                const uint64_t samplesPerTile64 =
+                    static_cast<uint64_t>(sampleSide) * sampleSide;
+                std::vector<Simulation::BrickCoord> drawableCoords;
+                sparseMidMeshGpuResources.CollectDrawableCoords(
+                    drawableCoords);
+                std::sort(
+                    drawableCoords.begin(),
+                    drawableCoords.end(),
+                    [](const Simulation::BrickCoord& a,
+                       const Simulation::BrickCoord& b) {
+                        if (a.y != b.y) {
+                            return a.y < b.y;
+                        }
+                        if (a.x != b.x) {
+                            return a.x < b.x;
+                        }
+                        return a.z < b.z;
+                    });
+                bool custodyValid =
+                    sampleSide >= 2u &&
+                    samplesPerTile64 <= UINT32_MAX &&
+                    !drawableCoords.empty();
+                const uint32_t samplesPerTile =
+                    custodyValid
+                    ? static_cast<uint32_t>(samplesPerTile64)
+                    : 0u;
+                uint64_t totalSamples = 0u;
+                for (const Simulation::BrickCoord& coord :
+                     drawableCoords) {
+                    const auto activeIt =
+                        sparseMidMeshPublicationActive.find(coord);
+                    if (activeIt ==
+                            sparseMidMeshPublicationActive.end() ||
+                        activeIt->second.packedSamples.size() !=
+                            samplesPerTile ||
+                        activeIt->second.identity.coord != coord ||
+                        activeIt->second.ring != coord.y ||
+                        activeIt->second.cellSize == 0u ||
+                        activeIt->second.mergeCells == 0u) {
+                        custodyValid = false;
+                        break;
+                    }
+                    totalSamples +=
+                        activeIt->second.packedSamples.size();
+                }
+                if (totalSamples > UINT32_MAX) {
+                    custodyValid = false;
+                }
+
+                std::ostringstream frameName;
+                frameName << std::setw(4) << std::setfill('0')
+                          << topologyFrame;
+                const std::filesystem::path packedPath =
+                    debugMidMeshTopologyRawDir /
+                    ("midmesh_packed_samples_frame_" +
+                     frameName.str() + ".bin");
+                const std::filesystem::path temporaryPath =
+                    packedPath.string() + ".tmp";
+                std::error_code directoryError;
+                std::filesystem::create_directories(
+                    debugMidMeshTopologyRawDir,
+                    directoryError);
+                bool writeOk =
+                    custodyValid && !directoryError;
+                std::ofstream output;
+                if (writeOk) {
+                    output.open(
+                        temporaryPath,
+                        std::ios::binary | std::ios::trunc);
+                    writeOk = static_cast<bool>(output);
+                }
+                auto writeU32 = [&](uint32_t value) {
+                    output.write(
+                        reinterpret_cast<const char*>(&value),
+                        sizeof(value));
+                };
+                auto writeI32 = [&](int32_t value) {
+                    output.write(
+                        reinterpret_cast<const char*>(&value),
+                        sizeof(value));
+                };
+                auto writeU64 = [&](uint64_t value) {
+                    output.write(
+                        reinterpret_cast<const char*>(&value),
+                        sizeof(value));
+                };
+                auto writeF32 = [&](float value) {
+                    output.write(
+                        reinterpret_cast<const char*>(&value),
+                        sizeof(value));
+                };
+                if (writeOk) {
+                    const char magic[8] = {
+                        'V', 'P', 'M', 'I', 'D', 'S', '2', '\0'
+                    };
+                    output.write(magic, sizeof(magic));
+                    writeU32(packedSampleSchema);
+                    writeU32(packedSampleHeaderBytes);
+                    writeU32(topologyFrame);
+                    writeU32(static_cast<uint32_t>(
+                        drawableCoords.size()));
+                    writeU32(sampleSide);
+                    writeU32(samplesPerTile);
+                    writeU32(packedSampleRecordBytes);
+                    writeU32(packedSampleStride);
+                    writeU32(sparseMidMeshTerraceStep);
+                    writeU32(sparseMidMeshEmitWater ? 1u : 0u);
+
+                    uint32_t sampleOffset = 0u;
+                    for (const Simulation::BrickCoord& coord :
+                         drawableCoords) {
+                        const MidMeshPublicationActiveState& active =
+                            sparseMidMeshPublicationActive.at(coord);
+                        writeI32(coord.x);
+                        writeI32(coord.y);
+                        writeI32(coord.z);
+                        writeU32(active.slot);
+                        writeI32(active.originX);
+                        writeI32(active.originZ);
+                        writeU32(active.cellSize);
+                        writeU32(active.mergeCells);
+                        writeU32(active.childMask);
+                        writeU32(active.buildVersion);
+                        writeU64(active.identity.contentSerial);
+                        writeU64(active.identity.cacheRevision);
+                        writeU32(active.faceCount);
+                        writeU32(sampleOffset);
+                        writeU32(
+                            (active.cullDistanceEnabled ? 1u : 0u) |
+                            (active.cullFrustumEnabled ? 2u : 0u));
+                        writeF32(active.cullCameraX);
+                        writeF32(active.cullCameraZ);
+                        writeF32(active.cullMinDistance);
+                        writeF32(active.cullMaxDistance);
+                        writeF32(active.cullPadding);
+                        sampleOffset += samplesPerTile;
+                    }
+                    for (const Simulation::BrickCoord& coord :
+                         drawableCoords) {
+                        const auto& samples =
+                            sparseMidMeshPublicationActive.at(coord)
+                                .packedSamples;
+                        output.write(
+                            reinterpret_cast<const char*>(
+                                samples.data()),
+                            static_cast<std::streamsize>(
+                                samples.size() *
+                                sizeof(uint32_t)));
+                    }
+                    output.flush();
+                    writeOk = static_cast<bool>(output);
+                    output.close();
+                }
+                if (writeOk) {
+                    std::error_code replaceError;
+                    std::filesystem::remove(
+                        packedPath,
+                        replaceError);
+                    replaceError.clear();
+                    std::filesystem::rename(
+                        temporaryPath,
+                        packedPath,
+                        replaceError);
+                    writeOk = !replaceError;
+                }
+                if (!writeOk) {
+                    std::error_code cleanupError;
+                    std::filesystem::remove(
+                        temporaryPath,
+                        cleanupError);
+                    spdlog::error(
+                        "MIDMESH_PACKED_SAMPLES_RAW frame={} "
+                        "status=error drawable={} active={} "
+                        "sampleSide={} samplesPerTile={} dirError={}",
+                        topologyFrame,
+                        drawableCoords.size(),
+                        sparseMidMeshPublicationActive.size(),
+                        sampleSide,
+                        samplesPerTile,
+                        directoryError.message());
+                } else {
+                    spdlog::info(
+                        "MIDMESH_PACKED_SAMPLES_RAW frame={} "
+                        "status=ok tiles={} sampleSide={} "
+                        "samplesPerTile={} totalSamples={} path={}",
+                        topologyFrame,
+                        drawableCoords.size(),
+                        sampleSide,
+                        samplesPerTile,
+                        totalSamples,
+                        packedPath.string());
+                }
+            }
+            sparseMidMeshGpuResources.QueueTopologyReadback(
+                commandList.Get(),
+                topologyFrame,
+                midMeshDrawArgsResource,
+                midMeshDrawArgCount);
         };
 
-        // Sparse surfaces are the near-field owner. Draw them first so they
-        // write depth/stencil; the fullscreen background raymarch runs only for
-        // pixels not already owned by sparse raster surfaces.
+        // Exact sparse surfaces claim first. The mid mesh is a fallback owner:
+        // it may draw only where exact left stencil unowned, then background
+        // raymarch fills only pixels neither raster path claimed.
         if (sparseRenderWorldThisFrame) {
+            if (traceFrameStages && frameCount < kFrameStageTraceLimit) {
+                spdlog::info("FRAME_STAGE {} public-render-start", frameCount);
+            }
             // Live edit-overlay bake: write this frame's brush edits straight into
             // the resident brick voxel pool (+ occupancy) right before the raymarch
             // reads it, so paint/erase render with zero propagation latency. The CPU
@@ -23556,10 +28572,23 @@ int RunSandbox(int argc, char* argv[]) {
                     editTelem.bakeRanges = bakeTicket.rangeCount;
                 }
             }
+            if (traceFrameStages && frameCount < kFrameStageTraceLimit) {
+                spdlog::info("FRAME_STAGE {} exact-layer-start", frameCount);
+            }
             renderSparseSurfaceLayer();
+            if (traceFrameStages && frameCount < kFrameStageTraceLimit) {
+                spdlog::info("FRAME_STAGE {} exact-layer-done", frameCount);
+                spdlog::info("FRAME_STAGE {} mid-layer-start", frameCount);
+            }
             renderSparseMidMeshLayer();
+            if (traceFrameStages && frameCount < kFrameStageTraceLimit) {
+                spdlog::info("FRAME_STAGE {} mid-layer-done", frameCount);
+            }
             if (gpuTimestampHeap) {
                 commandList->EndQuery(gpuTimestampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, gpuTimestampBase + 3);
+            }
+            if (traceFrameStages && frameCount < kFrameStageTraceLimit) {
+                spdlog::info("FRAME_STAGE {} voxel-render-start", frameCount);
             }
             renderer->RenderVoxels(
                 commandList.Get(),
@@ -23578,6 +28607,9 @@ int RunSandbox(int argc, char* argv[]) {
                 &sparseFarField,
                 &sparseNearField
             );
+            if (traceFrameStages && frameCount < kFrameStageTraceLimit) {
+                spdlog::info("FRAME_STAGE {} voxel-render-done", frameCount);
+            }
             if (gpuTimestampHeap) {
                 commandList->EndQuery(gpuTimestampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, gpuTimestampBase + 4);
             }
@@ -23600,6 +28632,45 @@ int RunSandbox(int argc, char* argv[]) {
                     dagStats.pageRadius,
                     dagStats.rootMinY);
             }
+            if (traceFrameStages && frameCount < kFrameStageTraceLimit) {
+                spdlog::info("FRAME_STAGE {} terrain-observers-start", frameCount);
+            }
+            renderer->RenderQueuedTerrainEvidenceObservers(
+                commandList.Get());
+            if (traceFrameStages && frameCount < kFrameStageTraceLimit) {
+                spdlog::info("FRAME_STAGE {} terrain-observers-done", frameCount);
+                spdlog::info("FRAME_STAGE {} terrain-readback-start", frameCount);
+            }
+            if (debugTerrainEvidence) {
+                spdlog::info(
+                    "TERRAIN_EVIDENCE_BACKEND frame={} configured=0x{:X} "
+                    "active=0x{:X} warn=0x{:X} cpu={} gpu={} ray={} near={} "
+                    "surfaceGpu={} surfaceRaster={} surfaceAuth={} mid={} far={} "
+                    "own={} coll={} phys={}",
+                    frameCount,
+                    sparseBackendConfiguredMaskLastFrame,
+                    sparseBackendActiveMaskLastFrame,
+                    sparseBackendWarnMaskLastFrame,
+                    (sparseBackendActiveMaskLastFrame & kBackendPipeCpuWorld) ? 1 : 0,
+                    (sparseBackendActiveMaskLastFrame & kBackendPipeGpuResources) ? 1 : 0,
+                    (sparseBackendActiveMaskLastFrame & kBackendPipeRaymarch) ? 1 : 0,
+                    (sparseBackendActiveMaskLastFrame & kBackendPipeNearBinding) ? 1 : 0,
+                    (sparseBackendActiveMaskLastFrame & kBackendPipeSurfaceGpu) ? 1 : 0,
+                    (sparseBackendActiveMaskLastFrame & kBackendPipeSurfaceRaster) ? 1 : 0,
+                    (sparseBackendActiveMaskLastFrame & kBackendPipeSurfaceAuthoritative) ? 1 : 0,
+                    (sparseBackendActiveMaskLastFrame & kBackendPipeMidClipmap) ? 1 : 0,
+                    (sparseBackendActiveMaskLastFrame & kBackendPipeFarSvo) ? 1 : 0,
+                    (sparseBackendActiveMaskLastFrame & kBackendPipeOwnership) ? 1 : 0,
+                    (sparseBackendActiveMaskLastFrame & kBackendPipeCollision) ? 1 : 0,
+                    (sparseBackendActiveMaskLastFrame & kBackendPipePhysics) ? 1 : 0);
+            }
+            renderer->QueueTerrainEvidenceReadback(
+                commandList.Get(),
+                static_cast<uint32_t>(frameCount),
+                cameraParams);
+            if (traceFrameStages && frameCount < kFrameStageTraceLimit) {
+                spdlog::info("FRAME_STAGE {} terrain-readback-done", frameCount);
+            }
             if (sparseNearField.surfaceAuthoritative) {
                 renderer->RenderOverlays(
                     commandList.Get(),
@@ -23607,6 +28678,9 @@ int RunSandbox(int argc, char* argv[]) {
                     cameraParams,
                     &brushPreview,
                     &characterPreview);
+            }
+            if (traceFrameStages && frameCount < kFrameStageTraceLimit) {
+                spdlog::info("FRAME_STAGE {} public-render-done", frameCount);
             }
         } else {
             if (gpuTimestampHeap) {
@@ -23921,8 +28995,15 @@ int RunSandbox(int argc, char* argv[]) {
                 const auto& sparseStats = sparseGpuResources.GetStats();
                 ImGui::Text("Sparse raymarch visual %s | debug %u | only %u",
                     enableSparseRaymarch ? "on" : "off",
-                    sparseRaymarchDebugMode,
+                    cameraParams.debugMode,
                     enableSparseOnlyRaymarch ? 1u : 0u);
+                if (debugSurfaceHandoffPixels) {
+                    ImGui::Text(
+                        "F8 overlay %u/%u: %s",
+                        debugSurfaceHandoffOverlayMode,
+                        kDebugSurfaceHandoffOverlayModeCount - 1u,
+                        debugSurfaceHandoffOverlayLabel(debugSurfaceHandoffOverlayMode));
+                }
                 const auto midResidencyOverlay =
                     Simulation::BuildClipmapResidencyMetadata(sparseClipmapTileCache.GetStats());
                 ImGui::Text("Sparse mid clipmap %s | %.0f..%.0f | cell %.0f | coverage h/v %.2f/%.2f",
@@ -24529,6 +29610,11 @@ int RunSandbox(int argc, char* argv[]) {
                         sparseGpuStats.renderOwnerSkyPixelsLastRetire,
                         sparseGpuStats.renderOwnerMissPixelsLastRetire,
                         sparseGpuStats.renderOwnerUnsafeNearMissPixelsLastRetire);
+                    ImGui::Text("Surface fragments exact %u mid %u | protected exact %u protected mid %u",
+                        sparseGpuStats.renderOwnerExactSurfaceFragmentsLastRetire,
+                        sparseGpuStats.renderOwnerMidSurfaceFragmentsLastRetire,
+                        sparseGpuStats.renderOwnerProtectedExactSurfaceFragmentsLastRetire,
+                        sparseGpuStats.renderOwnerProtectedMidSurfaceFragmentsLastRetire);
                     ImGui::Text("Sparse ownership mix bg %.0f%% midV %.0f%% farH %.0f%% sky %.0f%%",
                         sparseOwnershipBackgroundPixelShareLastRetire * 100.0f,
                         sparseOwnershipMidVoxelPixelShareLastRetire * 100.0f,
@@ -24867,15 +29953,20 @@ int RunSandbox(int argc, char* argv[]) {
                 (perfEndFrameMsLastFrame + perfCmdFinalizeMsLastFrame +
                  perfSwapBuffersMsLastFrame + perfSignalGenMsLastFrame +
                  perfLoggingMsLastFrame));
-            // residualUntracked = frame time NOT explained by accounted phases NOR
-            // by the four gap timers. If near 0, the gaps fully explain untracked.
+            const float rawAlignedGapMs = std::max(0.0f,
+                lastRawFrameMs - perfFrameBodyMsLastFrame);
+            const float knownAfterBodyTailMs =
+                perfLoopTailMsLastFrame + perfFrameEndLogMsLastFrame;
+            const float gapTailDeltaMs = rawAlignedGapMs - knownAfterBodyTailMs;
+            // residualUntracked is aligned to the raw frame interval: rawMs covers
+            // previous body + after-body tail, not the current in-progress body.
             const float residualUntrackedMs = std::max(0.0f,
-                lastRawFrameMs - (perfAccountedCpuMs + untrackedGapSumMs));
+                gapTailDeltaMs);
             spdlog::info(
-                "PERF_UNTRACKED frame={} fps={:.1f} rawMs={:.2f} bodyPrev={:.2f} accounted={:.2f} untrackedOrig={:.2f} "
+                "PERF_UNTRACKED frame={} fps={:.1f} rawMs={:.2f} bodyPrev={:.2f} gapAligned={:.2f} accounted={:.2f} untrackedOrig={:.2f} "
                 "gapSum={:.2f} gaps=postWait/prePhys/preRender/postRender:{:.2f}/{:.2f}/{:.2f}/{:.2f} "
                 "sliverSum={:.2f} slivers=gpuRead/endFrame/cmdFinalize/swap/signalGen/logging:{:.2f}/{:.2f}/{:.2f}/{:.2f}/{:.2f}/{:.2f} "
-                "loopTail={:.2f} frameEndLog={:.2f} "
+                "loopTail={:.2f} frameEndLog={:.2f} knownAfterBody={:.2f} gapTailDelta={:.2f} "
                 "postRenderResidual={:.2f} residualUntracked={:.2f} "
                 "namedPhases=prep/fence/chunk/phys/brush/render/present/postGen/inputEnd:{:.2f}/{:.2f}/{:.2f}/{:.2f}/{:.2f}/{:.2f}/{:.2f}/{:.2f}/{:.2f} "
                 "fenceWait={:.2f} gpuFrameMs={:.2f} gpuValid={}",
@@ -24883,6 +29974,7 @@ int RunSandbox(int argc, char* argv[]) {
                 instantFps,
                 lastRawFrameMs,
                 perfFrameBodyMsLastFrame,
+                rawAlignedGapMs,
                 perfAccountedCpuMs,
                 perfUntrackedMs,
                 untrackedGapSumMs,
@@ -24899,6 +29991,8 @@ int RunSandbox(int argc, char* argv[]) {
                 perfLoggingMsLastFrame,
                 perfLoopTailMsLastFrame,
                 perfFrameEndLogMsLastFrame,
+                knownAfterBodyTailMs,
+                gapTailDeltaMs,
                 postRenderResidualMs,
                 residualUntrackedMs,
                 perfFramePrepMs,
@@ -24987,7 +30081,7 @@ int RunSandbox(int argc, char* argv[]) {
                     return ring < values.size() ? values[ring] : 0u;
                 };
                 spdlog::info(
-                    "PERF_SPARSE_CLIPMAP frame={} prep={:.2f} interest={:.2f} reuse={} budget={:.2f} pump={:.2f} pumpHeight={:.2f} pumpVoxel={:.2f} budgetMid={} genHeight={} genVoxel={} evictHeight={} evictVoxel={} queuedHeight={} queuedVoxel={} missingHeight={} missingVoxel={} interestedHeight={} interestedVoxel={} anchors={}/{} voxelSurface={}/{} catchup=coverage/visible/protected/visual/ring:{}/{}/{}/{}/{} coveragePct={} worstRing={}/{}/{} parentHeld={}/{} voxelRings={} res={}/{}/{}/{} q={}/{}/{}/{} miss={}/{}/{}/{} int={}/{}/{}/{}",
+                    "PERF_SPARSE_CLIPMAP frame={} prep={:.2f} interest={:.2f} reuse={} budget={:.2f} pump={:.2f} pumpHeight={:.2f} pumpVoxel={:.2f} heightQueueMs={:.2f} heightDispatchMs={:.2f} heightJoinMs={:.2f} heightWorkerMaxMs={:.2f} heightGenerateMs={:.2f} heightCommitMs={:.2f} heightPending={} heightWorkers={} budgetMid={} genHeight={} genVoxel={} evictHeight={} evictVoxel={} queuedHeight={} queuedVoxel={} missingHeight={} missingVoxel={} interestedHeight={} interestedVoxel={} anchors={}/{} voxelSurface={}/{} catchup=coverage/visible/protected/visual/ring:{}/{}/{}/{}/{} coveragePct={} worstRing={}/{}/{} parentHeld={}/{} voxelRings={} res={}/{}/{}/{} q={}/{}/{}/{} miss={}/{}/{}/{} int={}/{}/{}/{}",
                     frameCount,
                     perfSparseClipmapPrepMs,
                     perfSparseClipmapInterestMs,
@@ -24996,6 +30090,14 @@ int RunSandbox(int argc, char* argv[]) {
                     perfSparseClipmapPumpMs,
                     midStats.pumpHeightMsLastFrame,
                     midStats.pumpVoxelMsLastFrame,
+                    midStats.heightPumpQueueMsLastFrame,
+                    midStats.heightPumpDispatchMsLastFrame,
+                    midStats.heightPumpJoinMsLastFrame,
+                    midStats.heightPumpWorkerMaxMsLastFrame,
+                    midStats.heightPumpGenerateMsLastFrame,
+                    midStats.heightPumpCommitMsLastFrame,
+                    midStats.heightPumpPendingTilesLastFrame,
+                    midStats.heightPumpWorkersLastFrame,
                     sparseMidClipmapBudgetLastFrame,
                     midStats.generatedTilesLastFrame,
                     midStats.generatedVoxelBricksLastFrame,
@@ -25484,7 +30586,7 @@ int RunSandbox(int argc, char* argv[]) {
                             projectedVisibleMissing);
                     }
                     spdlog::info(
-                            "PERF_SPARSE_CPU_DETAIL frame={} reqMs={:.2f} genMs={:.2f} clipMs={:.2f} trimMs={:.2f} request=attempt/unique/dup/resident/nonresident/allocated/spec/vis/coll:{}/{}/{}/{}/{}/{}/{}/{}/{} reqBudget={}/{}/{}/{} reqSkip=free/class/total/reject/knownEmpty/buried/specBackpressure:{}/{}/{}/{}/{}/{}/{} centerDelta={}/{}/{} fullRebuild={} terrainPrefetch=ms/rays/budget/seen/new/cleanThrottle:{:.2f}/{}/{}/{}/{}/{} terrainPrefetchMidCacheThrottle={} trimScan=calls/records/candidates/evicted:{}/{}/{}/{} replacementScan=calls/records/candidates/evicted/scansBudget:{}/{}/{}/{}/{} pool=resident/free/trimStart:{}/{}/{} clip=interest/reuse/pump/genHeight/genVoxel/missingHeight/missingVoxel/cap/active:{:.2f}/{}/{:.2f}/{}/{}/{}/{}/{}/{} clipBudget=ringsRebuilt/budgetCross:{}/{} surface=extractMs/stageMs/extractQueued/extracted/buriedFast/sort/sortHit/strictPops/generalSkip/generalRemainingMs:{:.2f}/{:.2f}/{}/{}/{}/{}/{}/{}/{}/{:.2f} surfaceParallel=active/bricks/workers/wallMs:{}/{}/{}/{:.2f}",
+                            "PERF_SPARSE_CPU_DETAIL frame={} reqMs={:.2f} genMs={:.2f} clipMs={:.2f} trimMs={:.2f} request=attempt/unique/dup/resident/nonresident/allocated/spec/vis/coll:{}/{}/{}/{}/{}/{}/{}/{}/{} reqBudget={}/{}/{}/{} reqSkip=free/class/total/reject/knownEmpty/buried/specBackpressure:{}/{}/{}/{}/{}/{}/{} centerDelta={}/{}/{} fullRebuild={} terrainPrefetch=ms/rays/budget/seen/new/cleanThrottle:{:.2f}/{}/{}/{}/{}/{} terrainPrefetchMidCacheThrottle={} trimScan=calls/records/candidates/evicted:{}/{}/{}/{} replacementScan=calls/records/candidates/evicted/scansBudget:{}/{}/{}/{}/{} pool=resident/free/trimStart:{}/{}/{} clip=interest/reuse/pump/genHeight/genVoxel/missingHeight/missingVoxel/cap/active:{:.2f}/{}/{:.2f}/{}/{}/{}/{}/{}/{} clipBudget=ringsRebuilt/budgetCross:{}/{} surface=extractMs/stageMs/extractQueued/extracted/buriedFast/sort/sortHit/strictPops/generalSkip/generalRemainingMs:{:.2f}/{:.2f}/{}/{}/{}/{}/{}/{}/{}/{:.2f} surfaceInline=bricks/ms:{}/{:.2f} surfaceParallel=active/bricks/workers/wallMs:{}/{}/{}/{:.2f} surfaceAsync=enabled/queue/result/pending/enqueued/applied/discarded/requeued/rejected/workerMs/enqueueMs:{}/{}/{}/{}/{}/{}/{}/{}/{}/{:.2f}/{:.2f}",
                         frameCount,
                         perfSparseRequestPrepMs,
                         perfSparseGenerationPrepMs,
@@ -25554,10 +30656,23 @@ int RunSandbox(int argc, char* argv[]) {
                         sparseWorldStats.surfaceStrictTimeBudgetUnsortedPopsLastFrame,
                         perfSparseSurfaceGeneralStrictSkipped,
                         perfSparseSurfaceGeneralRemainingMs,
+                        sparseWorldStats.surfaceInlineExtractionBricksLastFrame,
+                        sparseWorldStats.surfaceInlineExtractionMsLastFrame,
                         sparseWorldStats.parallelSurfaceExtractionActive,
                         sparseWorldStats.parallelSurfaceExtractionBricksLastFrame,
                         sparseWorldStats.parallelSurfaceExtractionWorkersLastFrame,
-                        sparseWorldStats.parallelSurfaceExtractionWallMsLastFrame);
+                        sparseWorldStats.parallelSurfaceExtractionWallMsLastFrame,
+                        sparseWorldStats.asyncSurfaceExtractionEnabled,
+                        sparseWorldStats.asyncSurfaceExtractionQueueDepth,
+                        sparseWorldStats.asyncSurfaceExtractionResultDepth,
+                        sparseWorldStats.asyncSurfaceExtractionPending,
+                        sparseWorldStats.asyncSurfaceExtractionEnqueuedLastFrame,
+                        sparseWorldStats.asyncSurfaceExtractionAppliedLastFrame,
+                        sparseWorldStats.asyncSurfaceExtractionDiscardedLastFrame,
+                        sparseWorldStats.asyncSurfaceExtractionRequeuedLastFrame,
+                        sparseWorldStats.asyncSurfaceExtractionRejectedLastFrame,
+                        sparseWorldStats.asyncSurfaceExtractionWorkerMsLastFrame,
+                        sparseWorldStats.asyncSurfaceExtractionEnqueueMsLastFrame);
                     if (sparseWorldStats.terrainColumnCachePersistentActive != 0u) {
                         spdlog::info(
                             "PERF_SPARSE_TERRAIN_COLUMN_CACHE frame={} enabled={} entries={} maxEntries={} cleared={} height=hit/miss:{}/{} relief=hit/miss:{}/{} missScreenPct={} unsafeNearMissPct={}",
@@ -25690,7 +30805,7 @@ int RunSandbox(int argc, char* argv[]) {
                             sparseRequestFastResidentTouchFallbacksLastFrame);
                 }
                 spdlog::info(
-                    "PERF_SPARSE frame={} runtimeTest={} surfaceAuth={} resident={} tracked={} class={}/{}/{}/{} qgen={}/{}/{}/{} genQueued={} pgen={}/{}/{}/{} staged={} qup={}/{}/{}/{} uploadQueued={} pup={}/{}/{}/{} qsurf={}/{}/{}/{} psurf={}/{}/{}/{} free={} evictLast={} invalidQueued={} emptyReqSkip={} knownEmpty={} edits={}/{} rDirty={}/{} rDirtyQ={} rDirtyUpload={}/{}/{} surface={}/{} unitFaces={} renderable={}/{} surfUpd={} surfPartial={}/{} surfRm={} surfGen={}/{} surfExtract={}/{}/{} surfEmptySkip={} surfEmptyFast={} surfSerial={} brushEval={} brushEdit={} brushBricks={} brushUploads={} brushDelta={}/{} brushDeltaMismatch={} brushGpuFb={}/{}/{}/{}/{} brushGpuFbMiss={} brushGpuFbHint={} brushGpuFbFallback={} gpuStaged={} gpuPartial={}/{}/{:.2f}KB pageEntries={} uploadMB={:.2f} uploadRingMB={:.2f}/{:.2f} uploadByteDefers={} overflow={} missRetired={} missPending={} missConsumed={} missFbStale={} missFbOverflow={} reqSpec={} reqVis={} reqColl={} reqBudget={}/{}/{}/{} protOver={} reqSkip={}/{}/{}/{}/{} buriedSolidSkip={} bodyColl={}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{:.2f} stress={}/{} scale={:.2f}/{:.2f}/{:.2f} protQ={} trimSpec={} rayScale={:.2f} bgQuality={:.2f} bgTier={} rayBudget={:.0f}/{} budgetGen={} budgetUpload={} budgetMid={} specSkip={} pressureTrim={} distTrimSkip={} trimStart={} replaceEvict={} retryUpload={} retryInvalid={} publishPending={} publishReady={} publishWait={}/{} publishEdited={} publishLag={} publishRetry={} publishStale={} publishSurfGate={}/{} publishTimeDefers={} midClip={} midStart={} midEnd={} midCov={:.2f}/{:.2f} midTiles={}/{} midInterest={}/{} midAnchors={}/{} midGen={} midUpload={} midRetry={} midVoxels={}/{} midVoxInterest={}/{} midVoxelGen={} midVoxelUpload={} midVoxelEvict={} midBytesMB={:.2f} midSerial={}",
+                    "PERF_SPARSE frame={} runtimeTest={} surfaceAuth={} resident={} tracked={} class={}/{}/{}/{} qgen={}/{}/{}/{} genQueued={} pgen={}/{}/{}/{} staged={} qup={}/{}/{}/{} uploadQueued={} pup={}/{}/{}/{} qsurf={}/{}/{}/{} psurf={}/{}/{}/{} free={} evictLast={} invalidQueued={} emptyReqSkip={} knownEmpty={} edits={}/{} rDirty={}/{} rDirtyQ={} rDirtyUpload={}/{}/{} surface={}/{} unitFaces={} renderable={}/{} surfUpd={} surfPartial={}/{} surfRm={} surfGen={}/{} surfExtract={}/{}/{} surfInline=bricks/ms:{}/{:.2f} surfParallel=active/bricks/workers/wallMs:{}/{}/{}/{:.2f} surfAsync=queue/result/pending/enqueued/applied/discarded/requeued:{}/{}/{}/{}/{}/{}/{} surfAsyncDetail=rejected/workerMs/enqueueMs:{}/{:.2f}/{:.2f} surfEmptySkip={} surfEmptyFast={} surfSerial={} brushEval={} brushEdit={} brushBricks={} brushUploads={} brushDelta={}/{} brushDeltaMismatch={} brushGpuFb={}/{}/{}/{}/{} brushGpuFbMiss={} brushGpuFbHint={} brushGpuFbFallback={} gpuStaged={} gpuPartial={}/{}/{:.2f}KB pageEntries={} uploadMB={:.2f} uploadRingMB={:.2f}/{:.2f} uploadByteDefers={} overflow={} missRetired={} missPending={} missConsumed={} missFbStale={} missFbOverflow={} reqSpec={} reqVis={} reqColl={} reqBudget={}/{}/{}/{} protOver={} reqSkip={}/{}/{}/{}/{} buriedSolidSkip={} bodyColl={}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{:.2f} stress={}/{} scale={:.2f}/{:.2f}/{:.2f} protQ={} trimSpec={} rayScale={:.2f} bgQuality={:.2f} bgTier={} rayBudget={:.0f}/{} budgetGen={} budgetUpload={} budgetMid={} specSkip={} pressureTrim={} distTrimSkip={} trimStart={} replaceEvict={} retryUpload={} retryInvalid={} publishPending={} publishReady={} publishWait={}/{} publishEdited={} publishLag={} publishRetry={} publishStale={} publishSurfGate={}/{} publishTimeDefers={} midClip={} midStart={} midEnd={} midCov={:.2f}/{:.2f} midTiles={}/{} midInterest={}/{} midAnchors={}/{} midGen={} midUpload={} midRetry={} midVoxels={}/{} midVoxInterest={}/{} midVoxelGen={} midVoxelUpload={} midVoxelEvict={} midBytesMB={:.2f} midSerial={}",
                     frameCount,
                     sparseRuntimeTestMode ? 1 : 0,
                     enableSparseSurfaceAuthoritative ? 1 : 0,
@@ -25754,6 +30869,22 @@ int RunSandbox(int argc, char* argv[]) {
                     sparseWorldStats.surfaceBricksExtractedLastFrame,
                     sparseWorldStats.surfaceExtractionQueuedBricks,
                     sparseSurfaceExtractionBudgetLastFrame,
+                    sparseWorldStats.surfaceInlineExtractionBricksLastFrame,
+                    sparseWorldStats.surfaceInlineExtractionMsLastFrame,
+                    sparseWorldStats.parallelSurfaceExtractionActive,
+                    sparseWorldStats.parallelSurfaceExtractionBricksLastFrame,
+                    sparseWorldStats.parallelSurfaceExtractionWorkersLastFrame,
+                    sparseWorldStats.parallelSurfaceExtractionWallMsLastFrame,
+                    sparseWorldStats.asyncSurfaceExtractionQueueDepth,
+                    sparseWorldStats.asyncSurfaceExtractionResultDepth,
+                    sparseWorldStats.asyncSurfaceExtractionPending,
+                    sparseWorldStats.asyncSurfaceExtractionEnqueuedLastFrame,
+                    sparseWorldStats.asyncSurfaceExtractionAppliedLastFrame,
+                    sparseWorldStats.asyncSurfaceExtractionDiscardedLastFrame,
+                    sparseWorldStats.asyncSurfaceExtractionRequeuedLastFrame,
+                    sparseWorldStats.asyncSurfaceExtractionRejectedLastFrame,
+                    sparseWorldStats.asyncSurfaceExtractionWorkerMsLastFrame,
+                    sparseWorldStats.asyncSurfaceExtractionEnqueueMsLastFrame,
                     sparseWorldStats.surfaceEmptyUploadsSkippedLastFrame,
                     sparseWorldStats.surfaceEmptyFastPathBricksLastFrame,
                     sparseWorldStats.surfaceSerial,
@@ -26521,7 +31652,7 @@ int RunSandbox(int argc, char* argv[]) {
             backgroundPassInfo.active &&
             ((frameCount % 60u) == 0u || backbufferCaptureDueThisFrame)) {
             spdlog::info(
-                "PERF_BACKGROUND_SPLIT frame={} enabled=1 scale={:.3f} lowRes={}x{} fullRes={}x{} surfaceFill={} clearProbe={} forceColor={} compositeDebug={} compositeForceColor={} capture={} foregroundStencilPct=-1 compositePct=-1 notes=final_composite_counters_from_bmp_audit",
+                "PERF_BACKGROUND_SPLIT frame={} enabled=1 scale={:.3f} lowRes={}x{} fullRes={}x{} surfaceFill={} foregroundMask={} clearProbe={} forceColor={} compositeDebug={} compositeForceColor={} capture={} foregroundStencilPct=-1 compositePct=-1 notes=final_composite_counters_from_bmp_audit",
                 frameCount,
                 backgroundPassInfo.scale,
                 backgroundPassInfo.backgroundWidth,
@@ -26529,6 +31660,7 @@ int RunSandbox(int argc, char* argv[]) {
                 backgroundPassInfo.fullWidth,
                 backgroundPassInfo.fullHeight,
                 backgroundPassInfo.surfaceRaymarchFill ? 1 : 0,
+                backgroundPassInfo.foregroundMask ? 1 : 0,
                 backgroundPassInfo.clearProbe ? 1 : 0,
                 backgroundPassInfo.forceColor ? 1 : 0,
                 backgroundPassInfo.compositeDebug ? 1 : 0,
@@ -26770,15 +31902,17 @@ int RunSandbox(int argc, char* argv[]) {
                 gpuTiming.valid ? gpuTiming.overlayMs : 0.0,
                 gpuTiming.valid ? 1 : 0);
         }
+        const bool slowFrameEndThisFrame =
+            perfFrameBodyMsLastFrame > 40.0f || lastRawFrameMs > 40.0f;
         if (enableRuntimeLog &&
-            (perfFrameBodyMsLastFrame > 40.0f || (frameCount % 120 == 0) || perfFrameEndIntervalDue)) {
+            (slowFrameEndThisFrame || (frameCount % 120 == 0) || perfFrameEndIntervalDue)) {
             static uint32_t slowFrameEndLogs = 0;
             const bool allowSlowFrameLog =
-                perfFrameBodyMsLastFrame <= 40.0f ||
+                !slowFrameEndThisFrame ||
                 slowFrameEndLogs < 96u ||
                 (frameCount % 60 == 0) ||
                 perfFrameEndIntervalDue;
-            if (perfFrameBodyMsLastFrame > 40.0f) {
+            if (slowFrameEndThisFrame) {
                 ++slowFrameEndLogs;
             }
             if (allowSlowFrameLog) {
@@ -26793,16 +31927,75 @@ int RunSandbox(int argc, char* argv[]) {
                 perfNoncritWaitMs =
                     waitSplitClipmapStats.asyncNoncriticalGenerationWaitMsLastFrame;
                 spdlog::info(
-                    "PERF_WAITSPLIT frame={} pumpWaitMs={:.2f} exactGenWaitMs={:.2f} surfaceWaitMs={:.2f} noncritWaitMs={:.2f} fenceWaitMs={:.2f}",
+                    "PERF_WAITSPLIT frame={} pumpWaitMs={:.2f} exactGenWaitMs={:.2f} surfaceWaitMs={:.2f} noncritWaitMs={:.2f} fenceWaitMs={:.2f} "
+                    "clipPumpHeightMs={:.2f} clipPumpVoxelMs={:.2f} heightQueueMs={:.2f} heightDispatchMs={:.2f} heightJoinMs={:.2f} heightWorkerMaxMs={:.2f} heightGenerateMs={:.2f} heightCommitMs={:.2f} heightPending={} heightWorkers={} clipGenHeight={} clipGenVoxel={} clipQueuedHeight={} clipQueuedVoxel={} "
+                    "clipMissingHeight={} clipMissingVoxel={} clipBudgetHit={} clipParallelBricks={} clipParallelWorkers={} clipParallelWallMs={:.2f} "
+                    "clipAsyncPending={} clipAsyncApplied={} clipAsyncWorkerMs={:.2f} clipInterestRings={} clipInterestBudgeted={} "
+                    "clipInterestLineMs={:.2f} clipInterestAnchorMs={:.2f} clipInterestSortEmitMs={:.2f} clipInterestBacklogMs={:.2f} clipInterestDiagMs={:.2f} "
+                    "surfaceInlineBricks={} surfaceInlineMs={:.2f} surfaceParallelBricks={} surfaceParallelWorkers={} surfaceParallelWallMs={:.2f} surfaceAsyncRejected={} surfaceAsyncEnqueueMs={:.2f} surfaceAsyncWorkerMs={:.2f} "
+                    "surfaceRouteAsync={} surfaceRouteAsyncSat={} surfaceRoutePubSat={} surfaceRouteAsyncQueue={} surfaceRouteAsyncResults={} surfaceReadyPubPending={} surfaceReadyPubOldestAge={}",
                     frameCount,
                     perfPumpWaitMs,
                     perfExactGenWaitMs,
                     perfSurfaceWaitMs,
                     perfNoncritWaitMs,
-                    perfFenceWaitMs);
+                    perfFenceWaitMs,
+                    waitSplitClipmapStats.pumpHeightMsLastFrame,
+                    waitSplitClipmapStats.pumpVoxelMsLastFrame,
+                    waitSplitClipmapStats.heightPumpQueueMsLastFrame,
+                    waitSplitClipmapStats.heightPumpDispatchMsLastFrame,
+                    waitSplitClipmapStats.heightPumpJoinMsLastFrame,
+                    waitSplitClipmapStats.heightPumpWorkerMaxMsLastFrame,
+                    waitSplitClipmapStats.heightPumpGenerateMsLastFrame,
+                    waitSplitClipmapStats.heightPumpCommitMsLastFrame,
+                    waitSplitClipmapStats.heightPumpPendingTilesLastFrame,
+                    waitSplitClipmapStats.heightPumpWorkersLastFrame,
+                    waitSplitClipmapStats.generatedTilesLastFrame,
+                    waitSplitClipmapStats.generatedVoxelBricksLastFrame,
+                    waitSplitClipmapStats.queuedTiles,
+                    waitSplitClipmapStats.queuedVoxelBricks,
+                    waitSplitClipmapStats.missingInterestedTiles,
+                    waitSplitClipmapStats.missingInterestedVoxelBricks,
+                    waitSplitClipmapStats.pumpBudgetHitLastFrame,
+                    waitSplitClipmapStats.parallelVoxelPumpBricksLastFrame,
+                    waitSplitClipmapStats.parallelVoxelPumpWorkersLastFrame,
+                    waitSplitClipmapStats.parallelVoxelPumpWallMsLastFrame,
+                    waitSplitClipmapStats.asyncNoncriticalGenerationPending,
+                    waitSplitClipmapStats.asyncNoncriticalGenerationAppliedLastFrame,
+                    waitSplitClipmapStats.asyncNoncriticalGenerationWorkerMsLastFrame,
+                    waitSplitClipmapStats.voxelInterestRingsRebuiltLastFrame,
+                    waitSplitClipmapStats.voxelInterestBudgetedRebuildsLastFrame,
+                    waitSplitClipmapStats.voxelInterestLineMsLastFrame,
+                    waitSplitClipmapStats.voxelInterestAnchorMsLastFrame,
+                    waitSplitClipmapStats.voxelInterestSortEmitMsLastFrame,
+                    waitSplitClipmapStats.voxelInterestBacklogMsLastFrame,
+                    waitSplitClipmapStats.voxelInterestDiagnosticsMsLastFrame,
+                    waitSplitWorldStats.surfaceInlineExtractionBricksLastFrame,
+                    waitSplitWorldStats.surfaceInlineExtractionMsLastFrame,
+                    waitSplitWorldStats.parallelSurfaceExtractionBricksLastFrame,
+                    waitSplitWorldStats.parallelSurfaceExtractionWorkersLastFrame,
+                    waitSplitWorldStats.parallelSurfaceExtractionWallMsLastFrame,
+                    waitSplitWorldStats.asyncSurfaceExtractionRejectedLastFrame,
+                    waitSplitWorldStats.asyncSurfaceExtractionEnqueueMsLastFrame,
+                    waitSplitWorldStats.asyncSurfaceExtractionWorkerMsLastFrame,
+                    sparseSurfaceRoutePreferAsyncLastFrame ? 1u : 0u,
+                    sparseSurfaceRouteAsyncSaturatedLastFrame ? 1u : 0u,
+                    sparseSurfaceRoutePublishSaturatedLastFrame ? 1u : 0u,
+                    sparseSurfaceRouteAsyncQueueDepthLastFrame,
+                    sparseSurfaceRouteAsyncResultDepthLastFrame,
+                    sparseSurfaceReadyPublishPendingLastFrame,
+                    sparseSurfaceReadyPublishOldestAgeLastFrame);
             }
+            const float perfGapPrevUnalignedMs =
+                std::max(0.0f, lastRawFrameMs - perfFrameBodyMsLastFrame);
+            const float perfGapAlignedMs =
+                std::max(0.0f, lastRawFrameMs - perfFrameBodyMsForRaw);
+            const float perfKnownAfterBodyTailMs =
+                perfLoopTailMsLastFrame + perfFrameEndLogMsLastFrame;
+            const float perfGapTailDeltaMs =
+                perfGapAlignedMs - perfKnownAfterBodyTailMs;
             spdlog::info(
-                "PERF_FRAME_END frame={} present={:.2f} postGen={:.2f} inputEnd={:.2f} gaps=postWait/prePhys/preRender/postRender:{:.2f}/{:.2f}/{:.2f}/{:.2f} sparsePost=feedback/cmd/begin/midSnap/plan/upload/publish/midUpload/stats/surfExtract/surfPlan/surfSnap/surfStage/surfEmit:{:.2f}/{:.2f}/{:.2f}/{:.2f}/{:.2f}/{:.2f}/{:.2f}/{:.2f}/{:.2f}/{:.2f}/{:.2f}/{:.2f}/{:.2f}/{:.2f} midUploadSplit=hostPrep/recordSubmit/producerWait:{:.2f}/{:.2f}/{:.2f} feedbackSplit=legacy/raycast/miss/brush/own/phys:{:.2f}/{:.2f}/{:.2f}/{:.2f}/{:.2f}/{:.2f} body={:.2f} gapPrev={:.2f} vsync={} rawMs={:.2f}",
+                "PERF_FRAME_END frame={} present={:.2f} postGen={:.2f} inputEnd={:.2f} gaps=postWait/prePhys/preRender/postRender:{:.2f}/{:.2f}/{:.2f}/{:.2f} sparsePost=feedback/cmd/begin/midSnap/plan/upload/publish/midUpload/stats/surfExtract/surfPlan/surfSnap/surfStage/surfEmit:{:.2f}/{:.2f}/{:.2f}/{:.2f}/{:.2f}/{:.2f}/{:.2f}/{:.2f}/{:.2f}/{:.2f}/{:.2f}/{:.2f}/{:.2f}/{:.2f} midUploadSplit=hostPrep/recordSubmit/producerWait:{:.2f}/{:.2f}/{:.2f} feedbackSplit=legacy/raycast/miss/brush/own/phys:{:.2f}/{:.2f}/{:.2f}/{:.2f}/{:.2f}/{:.2f} body={:.2f} gapPrev={:.2f} bodyForRaw={:.2f} gapAligned={:.2f} loopTail={:.2f} frameEndLog={:.2f} knownAfterBody={:.2f} gapTailDelta={:.2f} vsync={} rawMs={:.2f}",
                 frameCount,
                 perfPresentMs,
                 perfPostGenerationMsLastFrame,
@@ -26835,7 +32028,13 @@ int RunSandbox(int argc, char* argv[]) {
                 perfSparsePostOwnershipMs,
                 perfSparsePostPhysicsRetireMs,
                 perfFrameBodyMsLastFrame,
-                std::max(0.0f, lastRawFrameMs - perfFrameBodyMsLastFrame),
+                perfGapPrevUnalignedMs,
+                perfFrameBodyMsForRaw,
+                perfGapAlignedMs,
+                perfLoopTailMsLastFrame,
+                perfFrameEndLogMsLastFrame,
+                perfKnownAfterBodyTailMs,
+                perfGapTailDeltaMs,
                 window->IsVSyncEnabled() ? 1 : 0,
                 lastRawFrameMs);
             }
@@ -26945,13 +32144,18 @@ int RunSandbox(int argc, char* argv[]) {
                 // real look-around lag is here, not the mesh).
                 spdlog::info(
                     "PERF_SPARSE_REQ frame={} reqPrep={:.1f} = terrainCrit={:.1f} hierarchy={:.1f} statsFlush={:.1f} "
-                    "pressureTrim={:.1f} brushRetry={:.1f} ownerFeedback={:.1f} missFeedback={:.1f} hiddenExact={:.1f} || "
+                    "pressureTrim={:.1f} brushRetry={:.1f} ownerFeedback={:.1f} missFeedback={:.1f} hiddenExact={:.1f} "
+                    "hiddenExactSplit=water/general/candidates/audit:{:.2f}/{:.2f}/{:.2f}/{:.2f} || "
                     "genPrep={:.1f}",
                     frameCount, perfSparseRequestPrepMs,
                     perfSparseRequestTerrainCriticalMs, perfSparseRequestHierarchyMs,
                     perfSparseRequestStatsFlushMs, perfSparseRequestPressureTrimMs,
                     perfSparseRequestBrushRetryMs, perfSparseRequestOwnershipFeedbackMs,
                     perfSparseRequestMissFeedbackMs, perfSparseRequestHiddenExactMs,
+                    perfSparseRequestHiddenExactWaterProbeMs,
+                    perfSparseRequestHiddenExactGeneralProbeMs,
+                    perfSparseRequestHiddenExactCandidatesMs,
+                    perfSparseRequestHiddenExactAuditMs,
                     perfSparseGenerationPrepMs);
                 // genPrep internal split: prove whether the 20+ms genPrep on edit/move
                 // frames (where generated=0) is the async-completion APPLY (writing
@@ -26960,7 +32164,8 @@ int RunSandbox(int argc, char* argv[]) {
                     const auto& gpStats = sparseVoxelWorld.GetStats();
                     spdlog::info(
                         "PERF_GENPREP frame={} genPrep={:.1f} = asyncExactApplyMs={:.2f} asyncExactWorkerMs={:.2f} "
-                        "parallelWallMs={:.2f} parallelActive={} parallelBricks={} appliedVisible={} appliedPublicCrit={}",
+                        "parallelWallMs={:.2f} parallelActive={} parallelBricks={} appliedVisible={} appliedPublicCrit={} "
+                        "split=loops/pump/flush:{:.2f}/{:.2f}/{:.2f} terrainCritGen={} hiddenExactGen={} hiddenExactTracked={}",
                         frameCount, perfSparseGenerationPrepMs,
                         gpStats.asyncExactGenerationApplyMsLastFrame,
                         gpStats.asyncExactGenerationWorkerMsLastFrame,
@@ -26968,7 +32173,13 @@ int RunSandbox(int argc, char* argv[]) {
                         gpStats.parallelExactGenerationActive,
                         gpStats.parallelExactGenerationBricksLastFrame,
                         gpStats.asyncExactGenerationAppliedVisibleLaneLastFrame,
-                        gpStats.asyncExactGenerationAppliedPublicCriticalLaneLastFrame);
+                        gpStats.asyncExactGenerationAppliedPublicCriticalLaneLastFrame,
+                        perfSparseGenerationLoopsMs,
+                        perfSparseGenerationPumpMs,
+                        perfSparseGenerationFlushMs,
+                        perfSparseGenerationTerrainCriticalGenerated,
+                        perfSparseGenerationHiddenExactGenerated,
+                        perfSparseGenerationHiddenExactTracked);
                 }
             }
         }
@@ -27132,6 +32343,9 @@ int RunSandbox(int argc, char* argv[]) {
     // CRITICAL: Wait for all GPU work to complete before cleanup
     // This prevents OBJECT_DELETED_WHILE_STILL_IN_USE errors
     commandQueue->Flush();
+    renderer->RetireAllMidMeshNearestOracleReadbacks();
+    renderer->RetireAllTerrainEvidenceReadbacks();
+    sparseMidMeshGpuResources.RetireAllTopologyReadbacks();
     if (!pendingBackbufferCaptures.empty()) {
         for (const PendingBackbufferCapture& capture : pendingBackbufferCaptures) {
             WriteBackbufferBmp(capture);
@@ -27269,8 +32483,20 @@ int RunSandbox(int argc, char* argv[]) {
         return 9;
     }
     if (enableSparseBrushPaintSmoke && !sparseBrushPaintSmokePassed) {
+        const uint32_t sparseBrushPaintSmokeSettleFrame = sparseBrushPaintSmokeEndFrame + 180u;
+        const uint32_t requiredPaintCases =
+            sparseBrushPaintSmokeForcedCase < kSparseBrushPaintSmokeCaseCount
+                ? 1u
+                : kSparseBrushPaintSmokeCaseCount;
+        uint32_t coveredPaintCases = 0;
+        for (uint32_t caseIndex = 0; caseIndex < kSparseBrushPaintSmokeCaseCount; ++caseIndex) {
+            if (sparseBrushPaintSmokeCaseFrames[caseIndex] > 0u &&
+                sparseBrushPaintSmokeCaseQueued[caseIndex] > 0u) {
+                ++coveredPaintCases;
+            }
+        }
         spdlog::critical(
-            "VENPOD sparse brush paint smoke failed. frames={}/{} queued={}/{} retired={} applied={}/{} deltas={} fallback={} missingResident={} hints={} overflow={} deltaMismatch={} deferred={} requests={}",
+            "VENPOD sparse brush paint smoke failed. frames={}/{} queued={}/{} retired={} applied={}/{} deltas={} fallback={} missingResident={} hints={} overflow={} deltaMismatch={} cases={}/{} caseQueued={}/{}/{}/{} moving={} pathCells={} nonresident={} deferred={} requests={} settleFrame={}/{}",
             sparseBrushPaintSmokeActiveFrames,
             sparseBrushPaintSmokeMinFrames,
             sparseBrushPaintSmokeQueued,
@@ -27284,8 +32510,19 @@ int RunSandbox(int argc, char* argv[]) {
             sparseBrushPaintSmokeMissingHints,
             sparseBrushPaintSmokeOverflow,
             sparseBrushPaintSmokeDeltaMismatches,
+            coveredPaintCases,
+            requiredPaintCases,
+            sparseBrushPaintSmokeCaseQueued[0],
+            sparseBrushPaintSmokeCaseQueued[1],
+            sparseBrushPaintSmokeCaseQueued[2],
+            sparseBrushPaintSmokeCaseQueued[3],
+            enableSparseBrushPaintMovingSmoke ? 1 : 0,
+            sparseBrushPaintSmokePathCells.size(),
+            enableSparseBrushPaintNonresidentSmoke ? 1 : 0,
             sparseBrushPaintSmokeDeferred,
-            sparseBrushPaintSmokeResidencyRequests);
+            sparseBrushPaintSmokeResidencyRequests,
+            frameCount,
+            sparseBrushPaintSmokeSettleFrame);
         return 14;
     }
     if (sparseWalkTerrainParityFailed) {

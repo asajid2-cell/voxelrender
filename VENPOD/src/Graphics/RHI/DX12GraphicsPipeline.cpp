@@ -1,4 +1,5 @@
 #include "DX12GraphicsPipeline.h"
+#include <cstdlib>
 #include <spdlog/spdlog.h>
 #include <vector>
 
@@ -53,12 +54,41 @@ void DX12GraphicsPipeline::Shutdown() {
 void DX12GraphicsPipeline::Bind(ID3D12GraphicsCommandList* cmdList) {
     if (!cmdList) return;
 
+    const bool traceBind = std::getenv("VENPOD_TRACE_FRAME_STAGES") != nullptr;
+    if (traceBind) {
+        spdlog::info(
+            "PIPELINE_BIND root-signature-start pso={} root={}",
+            static_cast<const void*>(m_pso.Get()),
+            static_cast<const void*>(m_rootSignature.Get()));
+    }
     cmdList->SetGraphicsRootSignature(m_rootSignature.Get());
+    if (traceBind) {
+        spdlog::info(
+            "PIPELINE_BIND root-signature-done pso={} root={}",
+            static_cast<const void*>(m_pso.Get()),
+            static_cast<const void*>(m_rootSignature.Get()));
+        spdlog::info(
+            "PIPELINE_BIND pso-start pso={}",
+            static_cast<const void*>(m_pso.Get()));
+    }
     cmdList->SetPipelineState(m_pso.Get());
+    if (traceBind) {
+        spdlog::info(
+            "PIPELINE_BIND pso-done pso={}",
+            static_cast<const void*>(m_pso.Get()));
+        spdlog::info(
+            "PIPELINE_BIND topology-start pso={}",
+            static_cast<const void*>(m_pso.Get()));
+    }
 
     // CRITICAL: Always set topology - "Amnesia" crash prevention
     // DX12 does NOT remember topology between pipeline bindings
     cmdList->IASetPrimitiveTopology(m_topology);
+    if (traceBind) {
+        spdlog::info(
+            "PIPELINE_BIND topology-done pso={}",
+            static_cast<const void*>(m_pso.Get()));
+    }
 }
 
 Result<void> DX12GraphicsPipeline::CreateRootSignature(ID3D12Device* device, const GraphicsPipelineDesc& desc) {
@@ -185,6 +215,45 @@ Result<void> DX12GraphicsPipeline::CreateRootSignature(ID3D12Device* device, con
 
 Result<void> DX12GraphicsPipeline::CreatePSO(ID3D12Device* device, const GraphicsPipelineDesc& desc) {
     D3D12_GRAPHICS_PIPELINE_STATE_DESC psoDesc = {};
+    if (desc.conservativeRaster) {
+        D3D12_FEATURE_DATA_D3D12_OPTIONS options = {};
+        const HRESULT featureHr = device->CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS,
+            &options,
+            sizeof(options));
+        const char* pipelineName =
+            desc.debugName.empty() ? "unnamed" : desc.debugName.c_str();
+        if (FAILED(featureHr)) {
+            spdlog::error(
+                "PIPELINE_CONSERVATIVE_RASTER pipeline={} supported=0 "
+                "queryHr=0x{:08X}",
+                pipelineName,
+                static_cast<uint32_t>(featureHr));
+            return Error(
+                "Failed to query conservative raster support for {}: "
+                "0x{:08X}",
+                pipelineName,
+                static_cast<uint32_t>(featureHr));
+        }
+        const uint32_t tier =
+            static_cast<uint32_t>(options.ConservativeRasterizationTier);
+        const bool supported =
+            options.ConservativeRasterizationTier !=
+            D3D12_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED;
+        spdlog::info(
+            "PIPELINE_CONSERVATIVE_RASTER pipeline={} supported={} tier={} "
+            "queryHr=0x{:08X}",
+            pipelineName,
+            supported ? 1u : 0u,
+            tier,
+            static_cast<uint32_t>(featureHr));
+        if (!supported) {
+            return Error(
+                "Conservative rasterization is required by {} but is not "
+                "supported by this D3D12 device",
+                pipelineName);
+        }
+    }
 
     // Root signature
     psoDesc.pRootSignature = m_rootSignature.Get();
@@ -212,13 +281,22 @@ Result<void> DX12GraphicsPipeline::CreatePSO(ID3D12Device* device, const Graphic
     psoDesc.RasterizerState.MultisampleEnable = desc.sampleCount > 1;
     psoDesc.RasterizerState.AntialiasedLineEnable = FALSE;
     psoDesc.RasterizerState.ForcedSampleCount = 0;
-    psoDesc.RasterizerState.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
+    psoDesc.RasterizerState.ConservativeRaster =
+        desc.conservativeRaster
+            ? D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON
+            : D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
 
     // Blend state
     psoDesc.BlendState.AlphaToCoverageEnable = FALSE;
-    psoDesc.BlendState.IndependentBlendEnable = FALSE;
+    psoDesc.BlendState.IndependentBlendEnable =
+        desc.blendEnableByTarget.empty() ? FALSE : TRUE;
     for (int i = 0; i < 8; i++) {
-        psoDesc.BlendState.RenderTarget[i].BlendEnable = desc.blendEnable;
+        const bool blendEnabled =
+            static_cast<size_t>(i) < desc.blendEnableByTarget.size()
+                ? desc.blendEnableByTarget[static_cast<size_t>(i)] != 0u
+                : desc.blendEnable;
+        psoDesc.BlendState.RenderTarget[i].BlendEnable =
+            blendEnabled ? TRUE : FALSE;
         psoDesc.BlendState.RenderTarget[i].LogicOpEnable = FALSE;
         psoDesc.BlendState.RenderTarget[i].SrcBlend = D3D12_BLEND_SRC_ALPHA;
         psoDesc.BlendState.RenderTarget[i].DestBlend = D3D12_BLEND_INV_SRC_ALPHA;

@@ -5,7 +5,10 @@
 #include <climits>
 #include <cstring>
 #include <cmath>
+#include <fstream>
+#include <iomanip>
 #include <limits>
+#include <sstream>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -16,6 +19,10 @@ namespace VENPOD::Graphics {
 namespace {
 
 constexpr uint32_t kCullStatsUintCount = 13;
+constexpr uint32_t kDebugUploadStampShift = 8u;
+constexpr uint32_t kDebugUploadStampSerialMask = 0x7Fu;
+constexpr uint32_t kDebugUploadStampValidBit = 0x00008000u;
+constexpr uint32_t kDebugUploadStampVariantMask = 0x0000FF00u;
 
 bool IsSparseSurfaceRangeTombstone(const Simulation::SparseSurfaceBrickRange& range) {
     return (range.flags & Simulation::kSparseSurfaceRangeTombstone) != 0u &&
@@ -77,6 +84,33 @@ bool AppendAlignedUploadRange(
 
 bool SameBytes(const void* lhs, const void* rhs, size_t byteCount) {
     return byteCount == 0 || std::memcmp(lhs, rhs, byteCount) == 0;
+}
+
+void CopySurfaceFacesForUpload(
+    uint8_t* dst,
+    const Simulation::SparseSurfaceFace* src,
+    uint32_t faceCount,
+    bool stampDebugUpload,
+    uint32_t serial)
+{
+    const size_t byteCount =
+        static_cast<size_t>(faceCount) * sizeof(Simulation::SparseSurfaceFace);
+    if (!stampDebugUpload || faceCount == 0u) {
+        std::memcpy(dst, src, byteCount);
+        return;
+    }
+
+    Simulation::SparseSurfaceFace* out =
+        reinterpret_cast<Simulation::SparseSurfaceFace*>(dst);
+    const uint32_t serialStamp =
+        ((serial & kDebugUploadStampSerialMask) << kDebugUploadStampShift) |
+        kDebugUploadStampValidBit;
+    for (uint32_t i = 0; i < faceCount; ++i) {
+        out[i] = src[i];
+        out[i].payload =
+            (out[i].payload & ~kDebugUploadStampVariantMask) |
+            serialStamp;
+    }
 }
 
 float FiniteOr(float value, float fallback) {
@@ -317,6 +351,23 @@ void SetSurfaceRecordBoundsFromBrickCoord(
     record.maxX = record.maxY = record.maxZ = 0;
 }
 
+void SetSurfaceRecordBoundsFromSourceOrBrick(
+    const Simulation::SparseSurfaceRecord* source,
+    const Simulation::BrickCoord& coord,
+    Simulation::SparseSurfaceRecord& record)
+{
+    if (source) {
+        record.minX = source->minX;
+        record.minY = source->minY;
+        record.minZ = source->minZ;
+        record.maxX = source->maxX;
+        record.maxY = source->maxY;
+        record.maxZ = source->maxZ;
+        return;
+    }
+    SetSurfaceRecordBoundsFromBrickCoord(coord, record);
+}
+
 } // namespace
 
 SparseSurfaceGpuResources::~SparseSurfaceGpuResources() {
@@ -412,6 +463,35 @@ bool SparseSurfaceGpuResources::TryGetBrickDebugInfo(
         *outInfo = info;
     }
     return present;
+}
+
+uint32_t SparseSurfaceGpuResources::CollectDrawableCoords(
+    std::vector<Simulation::BrickCoord>& outCoords) const
+{
+    const size_t before = outCoords.size();
+    outCoords.reserve(outCoords.size() + m_drawSlotByCoord.size());
+    for (const auto& [coord, drawSlot] : m_drawSlotByCoord) {
+        if (drawSlot >= m_drawArgsMirror.size()) {
+            continue;
+        }
+        const Simulation::SparseSurfaceDrawArgs& args = m_drawArgsMirror[drawSlot];
+        if (args.indexCountPerInstance == 0u || args.instanceCount == 0u) {
+            continue;
+        }
+        auto recordIt = m_surfaceRecordIndexByCoord.find(coord);
+        if (recordIt == m_surfaceRecordIndexByCoord.end() ||
+            recordIt->second >= m_surfaceRecordMirror.size()) {
+            continue;
+        }
+        const Simulation::SparseSurfaceRecord& record = m_surfaceRecordMirror[recordIt->second];
+        if (record.flags == 0u || record.faceCount == 0u) {
+            continue;
+        }
+        outCoords.push_back(coord);
+    }
+    return static_cast<uint32_t>(std::min<size_t>(
+        outCoords.size() - before,
+        static_cast<size_t>(std::numeric_limits<uint32_t>::max())));
 }
 
 bool SparseSurfaceGpuResources::TryClassifyBrickGpuCull(
@@ -681,6 +761,22 @@ Result<void> SparseSurfaceGpuResources::Initialize(
         Shutdown();
         return Error("Failed to create sparse surface draw count UAV: {}", result.error());
     }
+    result = m_drawCountClearUpload.Initialize(
+        device,
+        std::max<uint64_t>(
+            sizeof(uint32_t) * kCullStatsUintCount,
+            256u),
+        "SparseSurfaceCullStatsClearUpload");
+    if (!result) {
+        Shutdown();
+        return Error(
+            "Failed to create sparse surface draw count clear upload: {}",
+            result.error());
+    }
+    std::memset(
+        m_drawCountClearUpload.GetMappedData(),
+        0,
+        sizeof(uint32_t) * kCullStatsUintCount);
 
     result = CreateVertexIdStream(device);
     if (!result) {
@@ -715,6 +811,14 @@ Result<void> SparseSurfaceGpuResources::Initialize(
             Shutdown();
             return Error("Failed to create sparse surface cull stats readback slot {}: {}", i, result.error());
         }
+    }
+
+    result = CreateTopologyReadbackResources(device);
+    if (!result) {
+        Shutdown();
+        return Error(
+            "Failed to create sparse surface topology readback resources: {}",
+            result.error());
     }
 
     if (config.useGpuCull) {
@@ -784,6 +888,7 @@ void SparseSurfaceGpuResources::Shutdown() {
     m_surfaceRecordBuffer.Shutdown();
     m_surfaceClusterBuffer.Shutdown();
     m_drawCountBuffer.Shutdown();
+    m_drawCountClearUpload.Shutdown();
     m_vertexIdStream.Shutdown();
     m_indexStream.Shutdown();
     m_vertexIdStreamUpload.Shutdown();
@@ -801,6 +906,15 @@ void SparseSurfaceGpuResources::Shutdown() {
     }
     m_cullStatsReadbackPending = {};
     m_cullStatsReadbackQueuedFrames = {};
+    for (TopologyReadbackSlot& slot : m_topologyReadbacks) {
+        slot.readback.Shutdown();
+        slot = {};
+    }
+    m_topologyFaceOffset = 0u;
+    m_topologyDrawOffset = 0u;
+    m_topologyRecordOffset = 0u;
+    m_topologyReadbackBytes = 0u;
+    m_topologyRawQueued = 0u;
     for (auto& upload : m_uploadRing) {
         upload.Shutdown();
     }
@@ -825,6 +939,69 @@ void SparseSurfaceGpuResources::Shutdown() {
     m_freeDrawSlots.clear();
     m_uploadWriteOffset = 0;
     m_activeUploadSlot = 0;
+}
+
+Result<void> SparseSurfaceGpuResources::CreateTopologyReadbackResources(
+    ID3D12Device* device)
+{
+    if (!m_config.debugTopologyReadback) {
+        return {};
+    }
+    if (!device) {
+        return Error(
+            "SparseSurfaceGpuResources::CreateTopologyReadbackResources - "
+            "device is null");
+    }
+
+    constexpr uint64_t kReadbackAlignment = 256u;
+    const uint64_t faceBytes =
+        static_cast<uint64_t>(m_config.maxFaces) *
+        sizeof(Simulation::SparseSurfaceFace);
+    const uint64_t drawBytes =
+        static_cast<uint64_t>(m_config.maxDrawCommands) *
+        sizeof(Simulation::SparseSurfaceDrawArgs);
+    const uint64_t recordBytes =
+        static_cast<uint64_t>(m_config.maxDrawCommands) *
+        sizeof(Simulation::SparseSurfaceRecord);
+    m_topologyFaceOffset = 0u;
+    m_topologyDrawOffset =
+        AlignUp(m_topologyFaceOffset + faceBytes, kReadbackAlignment);
+    m_topologyRecordOffset =
+        AlignUp(m_topologyDrawOffset + drawBytes, kReadbackAlignment);
+    m_topologyReadbackBytes =
+        AlignUp(m_topologyRecordOffset + recordBytes, kReadbackAlignment);
+    if (m_topologyDrawOffset == std::numeric_limits<uint64_t>::max() ||
+        m_topologyRecordOffset == std::numeric_limits<uint64_t>::max() ||
+        m_topologyReadbackBytes == std::numeric_limits<uint64_t>::max()) {
+        return Error("Sparse surface topology readback size overflow");
+    }
+
+    for (uint32_t slotIndex = 0u;
+         slotIndex < m_topologyReadbacks.size();
+         ++slotIndex) {
+        TopologyReadbackSlot& slot = m_topologyReadbacks[slotIndex];
+        auto result = slot.readback.Initialize(
+            device,
+            m_topologyReadbackBytes,
+            BufferUsage::Readback,
+            0u,
+            "SparseSurfaceTopologyReadback");
+        if (!result) {
+            return Error(
+                "topology readback slot {} initialization failed: {}",
+                slotIndex,
+                result.error());
+        }
+    }
+    spdlog::info(
+        "Sparse surface topology readbacks created: slots={} bytesPerSlot={} "
+        "faceCapacity={} drawCapacity={} recordCapacity={}",
+        static_cast<uint32_t>(m_topologyReadbacks.size()),
+        m_topologyReadbackBytes,
+        m_config.maxFaces,
+        m_config.maxDrawCommands,
+        m_config.maxDrawCommands);
+    return {};
 }
 
 Result<void> SparseSurfaceGpuResources::CreateVertexIdStream(ID3D12Device* device) {
@@ -940,8 +1117,10 @@ Result<void> SparseSurfaceGpuResources::CreateVertexIdStream(ID3D12Device* devic
 void SparseSurfaceGpuResources::BeginFrame(
     uint32_t frameIndex,
     uint64_t completedFenceValue,
-    uint64_t currentFrameFenceValue)
+    uint64_t currentFrameFenceValue,
+    uint64_t telemetryFrameIndex)
 {
+    m_currentTelemetryFrameIndex = telemetryFrameIndex;
     m_currentFrameFenceValue = currentFrameFenceValue;
     if (m_staticIaUploadComplete &&
         !m_staticIaUploadPending &&
@@ -1065,9 +1244,12 @@ bool SparseSurfaceGpuResources::StageDirtyPayloadSnapshot(
 
     std::unordered_set<Simulation::BrickCoord, Simulation::BrickCoordHash> dirtyCoords;
     dirtyCoords.reserve(snapshot.dirtyBricks.size());
+    std::unordered_map<Simulation::BrickCoord, uint32_t, Simulation::BrickCoordHash> dirtySerialByCoord;
+    dirtySerialByCoord.reserve(snapshot.dirtyBricks.size());
     for (const auto& item : snapshot.dirtyBricks) {
         if (item.serial <= snapshot.serial) {
             dirtyCoords.insert(item.coord);
+            dirtySerialByCoord[item.coord] = item.serial;
         }
     }
     std::unordered_set<Simulation::BrickCoord, Simulation::BrickCoordHash> removedCoords;
@@ -1084,6 +1266,16 @@ bool SparseSurfaceGpuResources::StageDirtyPayloadSnapshot(
     dirtyBatches.reserve(snapshot.drawBatches.size());
     for (const Simulation::SparseSurfaceDrawBatch& batch : snapshot.drawBatches) {
         dirtyBatches.emplace(batch.coord, &batch);
+    }
+    std::unordered_map<
+        Simulation::BrickCoord,
+        const Simulation::SparseSurfaceRecord*,
+        Simulation::BrickCoordHash> sourceRecordByCoord;
+    sourceRecordByCoord.reserve(snapshot.surfaceRecords.size());
+    for (const Simulation::SparseSurfaceRecord& record : snapshot.surfaceRecords) {
+        if (record.flags != 0u && record.faceCount != 0u) {
+            sourceRecordByCoord.emplace(record.coord, &record);
+        }
     }
     std::unordered_set<Simulation::BrickCoord, Simulation::BrickCoordHash> zeroFaceDirtyCoords;
     zeroFaceDirtyCoords.reserve(snapshot.dirtyBricks.size());
@@ -1384,11 +1576,28 @@ bool SparseSurfaceGpuResources::StageDirtyPayloadSnapshot(
         record.coord = coord;
         record.firstFace = allocation.firstFace;
         record.faceCount = allocation.faceCount;
-        record.flags = Simulation::SparseSurfacePackRecordFlags(
-            Simulation::kSparseSurfaceRangeValid,
-            directionMask);
-        record.generation = snapshot.serial;
-        SetSurfaceRecordBoundsFromBrickCoord(coord, record);
+        const auto sourceRecordIt = sourceRecordByCoord.find(coord);
+        const uint32_t sourceFlags = sourceRecordIt != sourceRecordByCoord.end()
+            ? sourceRecordIt->second->flags
+            : Simulation::SparseSurfacePackRecordFlags(
+                  Simulation::kSparseSurfaceRangeValid,
+                  directionMask);
+        const auto dirtySerialIt = dirtySerialByCoord.find(coord);
+        record.flags = sourceFlags & ~Simulation::kSparseSurfaceDebugWavePixel;
+        if (dirtySerialIt != dirtySerialByCoord.end() && record.flags != 0u) {
+            record.flags |= Simulation::kSparseSurfaceDebugWavePixel;
+        }
+        record.generation = dirtySerialIt != dirtySerialByCoord.end()
+            ? dirtySerialIt->second
+            : sourceRecordIt != sourceRecordByCoord.end()
+            ? sourceRecordIt->second->generation
+            : snapshot.serial;
+        SetSurfaceRecordBoundsFromSourceOrBrick(
+            sourceRecordIt != sourceRecordByCoord.end()
+                ? sourceRecordIt->second
+                : nullptr,
+            coord,
+            record);
         return record;
     };
 
@@ -1512,10 +1721,12 @@ bool SparseSurfaceGpuResources::StageDirtyPayloadSnapshot(
             destEnd > allocationEnd) {
             return false;
         }
-        std::memcpy(
+        CopySurfaceFacesForUpload(
             mapped + uploadOffset,
             sourceFaces + sourceFirstFace,
-            static_cast<size_t>(faceBytes));
+            faceCount,
+            m_debugStampFaceUploads,
+            ticket.serial);
         ticket.faceCopyRegions.push_back({
             uploadOffset,
             destFirstFace,
@@ -1664,6 +1875,71 @@ bool SparseSurfaceGpuResources::StageDirtyPayloadSnapshot(
             return false;
         }
         ++changedSurfaceClusters;
+        return true;
+    };
+    auto patchSourceRecordMetadataIfChanged = [&](
+        const Simulation::BrickCoord& coord,
+        const Simulation::SparseSurfaceFaceAllocation& allocation,
+        uint32_t directionMask) -> bool {
+        if (sourceRecordByCoord.find(coord) == sourceRecordByCoord.end()) {
+            return true;
+        }
+        auto recordIt = m_surfaceRecordIndexByCoord.find(coord);
+        if (recordIt == m_surfaceRecordIndexByCoord.end()) {
+            return true;
+        }
+        const uint32_t recordIndex = recordIt->second;
+        if (recordIndex >= m_surfaceRecordMirror.size()) {
+            return false;
+        }
+        Simulation::SparseSurfaceRecord record = buildRecord(coord, allocation, directionMask);
+        const Simulation::SparseSurfaceRecord* currentRecord = nullptr;
+        if (metadataMirrorsInitialized && recordIndex < nextSurfaceRecordMirror.size()) {
+            currentRecord = &nextSurfaceRecordMirror[recordIndex];
+        } else {
+            currentRecord = getIncrementalRecord(recordIndex);
+        }
+        if (currentRecord &&
+            SameBytes(currentRecord, &record, sizeof(Simulation::SparseSurfaceRecord))) {
+            return true;
+        }
+
+        if (ticket.incrementalMetadataPatches) {
+            if (!appendRecordPatch(recordIndex, record)) {
+                return false;
+            }
+            incrementalRecordOverrides[recordIndex] = record;
+            ++changedSurfaceRecords;
+            if (recordIndex < m_surfaceRecordClusterIndex.size()) {
+                const uint32_t clusterIndex = m_surfaceRecordClusterIndex[recordIndex];
+                if (clusterIndex != UINT32_MAX &&
+                    !appendIncrementalClusterPatch(clusterIndex)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        ensureMetadataMirrors();
+        if (recordIndex >= nextSurfaceRecordMirror.size()) {
+            return false;
+        }
+        nextSurfaceRecordMirror[recordIndex] = record;
+        if (!appendBufferCopy(
+                &nextSurfaceRecordMirror[recordIndex],
+                sizeof(Simulation::SparseSurfaceRecord),
+                static_cast<uint64_t>(recordIndex) * sizeof(Simulation::SparseSurfaceRecord),
+                ticket.surfaceRecordCopyRegions)) {
+            return false;
+        }
+        ++changedSurfaceRecords;
+        if (recordIndex < m_surfaceRecordClusterIndex.size()) {
+            const uint32_t clusterIndex = m_surfaceRecordClusterIndex[recordIndex];
+            if (clusterIndex != UINT32_MAX &&
+                !appendFullMirrorClusterPatch(clusterIndex)) {
+                return false;
+            }
+        }
         return true;
     };
 
@@ -2022,19 +2298,22 @@ bool SparseSurfaceGpuResources::StageDirtyPayloadSnapshot(
             ++fullPayloadCopyBrickCount;
         }
 
+        const uint32_t directionMask = Simulation::BuildSparseSurfaceDirectionMask(
+            batch.faces,
+            batch.faceCount);
+        if (!allocationChanged &&
+            !patchSourceRecordMetadataIfChanged(batch.coord, allocation, directionMask)) {
+            return failPayloadOnlyStage();
+        }
+
         if (allocationChanged) {
-            const uint32_t directionMask = Simulation::BuildSparseSurfaceDirectionMask(
-                batch.faces,
-                batch.faceCount);
             Simulation::SparseSurfaceBrickRange range;
             range.coord = batch.coord;
             range.firstFace = allocation.firstFace;
             range.faceCount = allocation.faceCount;
-            range.flags = Simulation::SparseSurfacePackRecordFlags(
-                Simulation::kSparseSurfaceRangeValid,
-                directionMask);
 
             Simulation::SparseSurfaceRecord record = buildRecord(batch.coord, allocation, directionMask);
+            range.flags = record.flags;
             const bool useExistingMetadataPatch =
                 ticket.incrementalMetadataPatches &&
                 canPatchExistingAllocationMetadata(batch.coord, batch.faceCount);
@@ -2387,12 +2666,13 @@ bool SparseSurfaceGpuResources::StageDirtyPayloadSnapshot(
         m_stats.stagedBytesLastFrame >= 256u * 1024u ||
         copiedPayloadFaceCount >= 8192u) {
         spdlog::info(
-            "PERF_SPARSE_DIRTY_STAGE serial={} dirty={} removed={} zeroFace={} allocChanged={} "
+            "PERF_SPARSE_DIRTY_STAGE frame={} serial={} dirty={} removed={} zeroFace={} allocChanged={} "
             "copyBricks={} copyFaces={} fullCopyBricks={} fullCopyFaces={} patchBricks={} "
             "patchFaces={} patchRegions={} mirrorCmpBricks={} cleanMirrorBricks={} changedRuns={} "
             "changedRunFaces={} mirrorUpdateBricks={} mirrorUpdateFaces={} newBricks={} deferred={} "
             "rangeCopies={} drawCopies={} recordCopies={} clusterCopies={} metadataFull={} metadataIncr={} "
             "stagedMB={:.2f} setupMs={:.2f} removedMs={:.2f} dirtyLoopMs={:.2f} finalMs={:.2f} totalMs={:.2f}",
+            m_currentTelemetryFrameIndex,
             snapshot.serial,
             static_cast<uint32_t>(snapshot.dirtyBricks.size()),
             static_cast<uint32_t>(snapshot.removedBricks.size()),
@@ -2461,6 +2741,17 @@ bool SparseSurfaceGpuResources::StageSnapshot(
         return false;
     }
 
+    std::unordered_map<
+        Simulation::BrickCoord,
+        const Simulation::SparseSurfaceRecord*,
+        Simulation::BrickCoordHash> sourceRecordByCoord;
+    sourceRecordByCoord.reserve(snapshot.surfaceRecords.size());
+    for (const Simulation::SparseSurfaceRecord& record : snapshot.surfaceRecords) {
+        if (record.flags != 0u && record.faceCount != 0u) {
+            sourceRecordByCoord.emplace(record.coord, &record);
+        }
+    }
+
     constexpr uint64_t kUploadAlignment = 256u;
     const uint64_t uploadWriteOffsetBeforeStage = m_uploadWriteOffset;
     if (m_config.useRangeAllocator) {
@@ -2492,8 +2783,11 @@ bool SparseSurfaceGpuResources::StageSnapshot(
 
         std::unordered_set<Simulation::BrickCoord, Simulation::BrickCoordHash> dirtyCoords;
         dirtyCoords.reserve(snapshot.dirtyBricks.size());
+        std::unordered_map<Simulation::BrickCoord, uint32_t, Simulation::BrickCoordHash> dirtySerialByCoord;
+        dirtySerialByCoord.reserve(snapshot.dirtyBricks.size());
         for (const auto& item : snapshot.dirtyBricks) {
             dirtyCoords.insert(item.coord);
+            dirtySerialByCoord[item.coord] = item.serial;
         }
 
         SparseSurfaceUploadTicket ticket;
@@ -2668,10 +2962,12 @@ bool SparseSurfaceGpuResources::StageSnapshot(
                 destEnd > allocationEnd) {
                 return false;
             }
-            std::memcpy(
+            CopySurfaceFacesForUpload(
                 mapped + uploadOffset,
                 sourceFaces + sourceFirstFace,
-                static_cast<size_t>(faceBytes));
+                faceCount,
+                m_debugStampFaceUploads,
+                ticket.serial);
             ticket.faceCopyRegions.push_back({
                 uploadOffset,
                 destFirstFace,
@@ -2839,9 +3135,26 @@ bool SparseSurfaceGpuResources::StageSnapshot(
                 record.coord = range.coord;
                 record.firstFace = range.firstFace;
                 record.faceCount = range.faceCount;
-                record.flags = range.flags;
-                record.generation = snapshot.serial;
-                SetSurfaceRecordBoundsFromBrickCoord(range.coord, record);
+                const auto sourceRecordIt = sourceRecordByCoord.find(range.coord);
+                const uint32_t sourceFlags = sourceRecordIt != sourceRecordByCoord.end()
+                    ? sourceRecordIt->second->flags
+                    : range.flags;
+                const auto dirtySerialIt = dirtySerialByCoord.find(range.coord);
+                record.flags = sourceFlags & ~Simulation::kSparseSurfaceDebugWavePixel;
+                if (dirtySerialIt != dirtySerialByCoord.end() && record.flags != 0u) {
+                    record.flags |= Simulation::kSparseSurfaceDebugWavePixel;
+                }
+                record.generation = dirtySerialIt != dirtySerialByCoord.end()
+                    ? dirtySerialIt->second
+                    : sourceRecordIt != sourceRecordByCoord.end()
+                    ? sourceRecordIt->second->generation
+                    : snapshot.serial;
+                SetSurfaceRecordBoundsFromSourceOrBrick(
+                    sourceRecordIt != sourceRecordByCoord.end()
+                        ? sourceRecordIt->second
+                        : nullptr,
+                    range.coord,
+                    record);
                 remappedSurfaceRecords.push_back(record);
             }
         }
@@ -3153,7 +3466,12 @@ bool SparseSurfaceGpuResources::StageSnapshot(
     }
 
     if (faceBytes > 0) {
-        std::memcpy(mapped + faceOffset, snapshot.faces.data(), static_cast<size_t>(faceBytes));
+        CopySurfaceFacesForUpload(
+            mapped + faceOffset,
+            snapshot.faces.data(),
+            static_cast<uint32_t>(snapshot.faces.size()),
+            m_debugStampFaceUploads,
+            snapshot.serial);
     }
     if (rangeBytes > 0) {
         std::memcpy(mapped + rangeOffset, snapshot.ranges.data(), static_cast<size_t>(rangeBytes));
@@ -3660,13 +3978,19 @@ bool SparseSurfaceGpuResources::BuildFallbackDrawArgsExcluding(
     ID3D12GraphicsCommandList* commandList,
     const std::unordered_set<Simulation::BrickCoord, Simulation::BrickCoordHash>& excludedCoords,
     uint32_t* outExcludedDrawSlots,
-    uint32_t* outCommandCount)
+    uint32_t* outCommandCount,
+    const std::unordered_map<Simulation::BrickCoord, float, Simulation::BrickCoordHash>*
+        partialDrawFractions,
+    uint32_t* outPartialDrawSlots)
 {
     if (outExcludedDrawSlots) {
         *outExcludedDrawSlots = 0u;
     }
     if (outCommandCount) {
         *outCommandCount = 0u;
+    }
+    if (outPartialDrawSlots) {
+        *outPartialDrawSlots = 0u;
     }
     if (!commandList ||
         !m_stats.initialized ||
@@ -3687,6 +4011,38 @@ bool SparseSurfaceGpuResources::BuildFallbackDrawArgsExcluding(
         if (drawSlot < fallback.size()) {
             fallback[drawSlot] = {};
             ++excludedSlots;
+        }
+    }
+    uint32_t partialSlots = 0u;
+    if (partialDrawFractions) {
+        // Dissolve-in: draw only the leading fraction of the brick's faces
+        // (6 indices per face). The prefix grows each frame until the brick
+        // commits, so exact fades in face-by-face instead of popping.
+        for (const auto& [coord, fraction] : *partialDrawFractions) {
+            auto it = m_drawSlotByCoord.find(coord);
+            if (it == m_drawSlotByCoord.end()) {
+                continue;
+            }
+            const uint32_t drawSlot = it->second;
+            if (drawSlot >= fallback.size()) {
+                continue;
+            }
+            Simulation::SparseSurfaceDrawArgs& args = fallback[drawSlot];
+            if (args.instanceCount == 0u || args.indexCountPerInstance < 6u) {
+                continue;
+            }
+            const uint32_t faceCount = args.indexCountPerInstance / 6u;
+            const float clamped = std::min(std::max(fraction, 0.0f), 1.0f);
+            const uint32_t drawFaces = std::min(
+                faceCount,
+                static_cast<uint32_t>(
+                    std::floor(clamped * static_cast<float>(faceCount))));
+            if (drawFaces == 0u) {
+                args = {};
+            } else {
+                args.indexCountPerInstance = drawFaces * 6u;
+            }
+            ++partialSlots;
         }
     }
 
@@ -3714,6 +4070,9 @@ bool SparseSurfaceGpuResources::BuildFallbackDrawArgsExcluding(
     }
     if (outCommandCount) {
         *outCommandCount = static_cast<uint32_t>(fallback.size());
+    }
+    if (outPartialDrawSlots) {
+        *outPartialDrawSlots = partialSlots;
     }
     return true;
 }
@@ -3899,22 +4258,19 @@ bool SparseSurfaceGpuResources::DispatchGpuCull(
     m_surfaceRecordBuffer.TransitionTo(commandList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     m_surfaceClusterBuffer.TransitionTo(commandList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     m_drawArgsBuffer.TransitionTo(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    m_drawCountBuffer.TransitionTo(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-
-    const UINT clearValues[4] = {0u, 0u, 0u, 0u};
-    commandList->ClearUnorderedAccessViewUint(
-        m_drawCountBuffer.GetShaderVisibleUAV().gpu,
-        m_drawCountBuffer.GetStagingUAV().cpu,
+    if (!m_drawCountClearUpload.GetResource()) {
+        return false;
+    }
+    m_drawCountBuffer.TransitionTo(commandList, D3D12_RESOURCE_STATE_COPY_DEST);
+    commandList->CopyBufferRegion(
         m_drawCountBuffer.GetResource(),
-        clearValues,
-        0,
-        nullptr);
-
-    D3D12_RESOURCE_BARRIER clearStatsBarrier = {};
-    clearStatsBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-    clearStatsBarrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
-    clearStatsBarrier.UAV.pResource = m_drawCountBuffer.GetResource();
-    commandList->ResourceBarrier(1, &clearStatsBarrier);
+        0u,
+        m_drawCountClearUpload.GetResource(),
+        0u,
+        sizeof(uint32_t) * kCullStatsUintCount);
+    m_drawCountBuffer.TransitionTo(
+        commandList,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
     if (recordCount > 0u && clusterCount > 0u) {
         m_surfaceCullPipeline.Bind(commandList);
@@ -4034,6 +4390,278 @@ bool SparseSurfaceGpuResources::RetireGpuCullStatsReadback(uint32_t frameIndex)
     }
     m_stats.gpuCullStatsReadbackPending = pendingReadbacks;
     return true;
+}
+
+void SparseSurfaceGpuResources::QueueTopologyReadback(
+    ID3D12GraphicsCommandList* commandList,
+    uint32_t frameNumber,
+    ID3D12Resource* finalizedDrawArgs,
+    uint32_t finalizedDrawCount)
+{
+    if (!m_stats.initialized ||
+        !m_config.debugTopologyReadback ||
+        !commandList ||
+        !finalizedDrawArgs ||
+        finalizedDrawCount == 0u ||
+        m_config.debugTopologyRawCount == 0u ||
+        frameNumber < m_config.debugTopologyRawStartFrame) {
+        return;
+    }
+    const uint32_t interval =
+        std::max(1u, m_config.debugTopologyRawIntervalFrames);
+    const uint32_t frameOffset =
+        frameNumber - m_config.debugTopologyRawStartFrame;
+    if ((frameOffset % interval) != 0u ||
+        (frameOffset / interval) >= m_config.debugTopologyRawCount) {
+        return;
+    }
+    spdlog::info(
+        "MIDMESH_TOPOLOGY_QUEUE frame={} slot={}",
+        frameNumber,
+        m_activeUploadSlot);
+    if (frameNumber == m_config.debugTopologyDropReadbackFrame) {
+        spdlog::warn(
+            "MIDMESH_TOPOLOGY_SKIP frame={} reason=injected-drop",
+            frameNumber);
+        return;
+    }
+
+    const uint32_t slotIndex =
+        m_activeUploadSlot %
+        static_cast<uint32_t>(m_topologyReadbacks.size());
+    TopologyReadbackSlot& slot = m_topologyReadbacks[slotIndex];
+    if (slot.pending || !slot.readback.GetResource()) {
+        spdlog::warn(
+            "MIDMESH_TOPOLOGY_SKIP frame={} reason=readback-slot-busy slot={}",
+            frameNumber,
+            slotIndex);
+        return;
+    }
+
+    // Capture the complete submitted buffers. Sizing a GPU readback from CPU
+    // mirrors can truncate a draw whose GPU record advanced beyond stale CPU
+    // metadata, which makes the verifier silently omit the exact bytes it must
+    // judge. Inactive capacity is retained and filtered offline from raw draws.
+    const uint32_t drawCount = m_config.maxDrawCommands;
+    const uint32_t recordCount = m_config.maxDrawCommands;
+    const uint64_t faceCapacity = m_config.maxFaces;
+    const uint64_t faceBytes =
+        faceCapacity * sizeof(Simulation::SparseSurfaceFace);
+    const uint64_t drawBytes =
+        static_cast<uint64_t>(drawCount) *
+        sizeof(Simulation::SparseSurfaceDrawArgs);
+    const uint64_t recordBytes =
+        static_cast<uint64_t>(recordCount) *
+        sizeof(Simulation::SparseSurfaceRecord);
+    if (faceBytes == 0u || drawBytes == 0u || recordBytes == 0u) {
+        spdlog::warn(
+            "MIDMESH_TOPOLOGY_SKIP frame={} reason=empty-snapshot "
+            "faceBytes={} drawBytes={} recordBytes={}",
+            frameNumber,
+            faceBytes,
+            drawBytes,
+            recordBytes);
+        return;
+    }
+
+    GPUBuffer* drawBuffer = nullptr;
+    if (finalizedDrawArgs == m_drawArgsBuffer.GetResource()) {
+        drawBuffer = &m_drawArgsBuffer;
+    } else if (finalizedDrawArgs == m_fallbackDrawArgsBuffer.GetResource()) {
+        drawBuffer = &m_fallbackDrawArgsBuffer;
+    } else {
+        spdlog::error(
+            "MIDMESH_TOPOLOGY_SKIP frame={} reason=unknown-draw-buffer",
+            frameNumber);
+        return;
+    }
+
+    const D3D12_RESOURCE_STATES faceState = m_faceBuffer.GetCurrentState();
+    const D3D12_RESOURCE_STATES drawState = drawBuffer->GetCurrentState();
+    const D3D12_RESOURCE_STATES recordState =
+        m_surfaceRecordBuffer.GetCurrentState();
+    m_faceBuffer.TransitionTo(commandList, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    drawBuffer->TransitionTo(commandList, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    m_surfaceRecordBuffer.TransitionTo(
+        commandList,
+        D3D12_RESOURCE_STATE_COPY_SOURCE);
+    commandList->CopyBufferRegion(
+        slot.readback.GetResource(),
+        m_topologyFaceOffset,
+        m_faceBuffer.GetResource(),
+        0u,
+        faceBytes);
+    commandList->CopyBufferRegion(
+        slot.readback.GetResource(),
+        m_topologyDrawOffset,
+        drawBuffer->GetResource(),
+        0u,
+        drawBytes);
+    commandList->CopyBufferRegion(
+        slot.readback.GetResource(),
+        m_topologyRecordOffset,
+        m_surfaceRecordBuffer.GetResource(),
+        0u,
+        recordBytes);
+    m_faceBuffer.TransitionTo(commandList, faceState);
+    drawBuffer->TransitionTo(commandList, drawState);
+    m_surfaceRecordBuffer.TransitionTo(commandList, recordState);
+
+    slot.frame = frameNumber;
+    slot.faceBytes = faceBytes;
+    slot.drawBytes = drawBytes;
+    slot.recordBytes = recordBytes;
+    slot.faceCapacity = static_cast<uint32_t>(faceCapacity);
+    slot.drawCount = drawCount;
+    slot.recordCount = recordCount;
+    slot.finalizedDrawCountHint =
+        std::min(finalizedDrawCount, m_config.maxDrawCommands);
+    slot.uploadedRecordCountHint =
+        std::min(m_stats.uploadedSurfaceRecords, m_config.maxDrawCommands);
+    slot.pending = true;
+    slot.rawRequested = true;
+    ++m_topologyRawQueued;
+}
+
+void SparseSurfaceGpuResources::RetireTopologyReadback(uint32_t frameIndex) {
+    if (!m_config.debugTopologyReadback ||
+        frameIndex >= m_topologyReadbacks.size()) {
+        return;
+    }
+    TopologyReadbackSlot& slot = m_topologyReadbacks[frameIndex];
+    if (!slot.pending || !slot.readback.GetResource()) {
+        return;
+    }
+
+    const auto* mapped =
+        static_cast<const uint8_t*>(slot.readback.Map());
+    if (!mapped) {
+        spdlog::error(
+            "MIDMESH_TOPOLOGY_SKIP frame={} reason=map-failed",
+            slot.frame);
+        slot.pending = false;
+        slot.rawRequested = false;
+        return;
+    }
+
+    bool writeOk = true;
+    std::error_code createDirError;
+    std::filesystem::create_directories(
+        m_config.debugTopologyRawDir,
+        createDirError);
+    writeOk = !createDirError;
+    std::ostringstream frameName;
+    frameName << std::setw(4) << std::setfill('0') << slot.frame;
+    const std::string frameText = frameName.str();
+    const std::filesystem::path facePath =
+        m_config.debugTopologyRawDir /
+        ("midmesh_faces_frame_" + frameText + ".bin");
+    const std::filesystem::path drawPath =
+        m_config.debugTopologyRawDir /
+        ("midmesh_draw_args_frame_" + frameText + ".bin");
+    const std::filesystem::path recordPath =
+        m_config.debugTopologyRawDir /
+        ("midmesh_records_frame_" + frameText + ".bin");
+    const std::filesystem::path metadataPath =
+        m_config.debugTopologyRawDir /
+        ("midmesh_topology_frame_" + frameText + ".json");
+
+    auto writeBytes = [&](const std::filesystem::path& path,
+                          const uint8_t* bytes,
+                          uint64_t byteCount) {
+        if (!writeOk) {
+            return;
+        }
+        std::ofstream output(path, std::ios::binary);
+        if (!output) {
+            writeOk = false;
+            return;
+        }
+        output.write(
+            reinterpret_cast<const char*>(bytes),
+            static_cast<std::streamsize>(byteCount));
+        writeOk = static_cast<bool>(output);
+    };
+    writeBytes(
+        facePath,
+        mapped + m_topologyFaceOffset,
+        slot.faceBytes);
+    writeBytes(
+        drawPath,
+        mapped + m_topologyDrawOffset,
+        slot.drawBytes);
+    writeBytes(
+        recordPath,
+        mapped + m_topologyRecordOffset,
+        slot.recordBytes);
+    if (writeOk) {
+        std::ofstream metadata(metadataPath, std::ios::binary);
+        metadata
+            << "{\n"
+            << "  \"schemaVersion\": 1,\n"
+            << "  \"frame\": " << slot.frame << ",\n"
+            << "  \"faceStride\": "
+            << sizeof(Simulation::SparseSurfaceFace) << ",\n"
+            << "  \"drawStride\": "
+            << sizeof(Simulation::SparseSurfaceDrawArgs) << ",\n"
+            << "  \"recordStride\": "
+            << sizeof(Simulation::SparseSurfaceRecord) << ",\n"
+            << "  \"faceCapacity\": " << slot.faceCapacity << ",\n"
+            << "  \"drawCount\": " << slot.drawCount << ",\n"
+             << "  \"recordCount\": " << slot.recordCount << ",\n"
+             << "  \"finalizedDrawCountHint\": "
+             << slot.finalizedDrawCountHint << ",\n"
+             << "  \"uploadedRecordCountHint\": "
+             << slot.uploadedRecordCountHint << ",\n"
+            << "  \"faces\": \"" << facePath.filename().string()
+            << "\",\n"
+            << "  \"drawArgs\": \"" << drawPath.filename().string()
+            << "\",\n"
+            << "  \"records\": \"" << recordPath.filename().string()
+            << "\"\n"
+            << "}\n";
+        writeOk = static_cast<bool>(metadata);
+    }
+    slot.readback.Unmap();
+
+    if (writeOk) {
+        spdlog::info(
+            "MIDMESH_TOPOLOGY_RAW frame={} status=ok faceBytes={} "
+            "drawBytes={} recordBytes={} faceCapacity={} drawCount={} "
+            "recordCount={} metadata={}",
+            slot.frame,
+            slot.faceBytes,
+            slot.drawBytes,
+            slot.recordBytes,
+            slot.faceCapacity,
+            slot.drawCount,
+            slot.recordCount,
+            metadataPath.string());
+        spdlog::info(
+            "MIDMESH_TOPOLOGY_RETIRED frame={} slot={}",
+            slot.frame,
+            frameIndex);
+    } else {
+        spdlog::error(
+            "MIDMESH_TOPOLOGY_RAW frame={} status=error directory={} "
+            "createDirError={}",
+            slot.frame,
+            m_config.debugTopologyRawDir.string(),
+            createDirError.message());
+    }
+    slot.pending = false;
+    slot.rawRequested = false;
+}
+
+void SparseSurfaceGpuResources::RetireAllTopologyReadbacks() {
+    if (!m_config.debugTopologyReadback) {
+        return;
+    }
+    for (uint32_t slotIndex = 0u;
+         slotIndex < m_topologyReadbacks.size();
+         ++slotIndex) {
+        RetireTopologyReadback(slotIndex);
+    }
 }
 
 } // namespace VENPOD::Graphics

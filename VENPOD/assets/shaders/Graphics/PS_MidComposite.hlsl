@@ -7,6 +7,10 @@
 // rgba AS-IS so the pipeline's alpha-over blend preserves coverage: alpha 0
 // leaves the full pass untouched, alpha 1 shows the mid terrain.
 Texture2D<float4> MidColor : register(t0);
+#ifdef VENPOD_TERRAIN_EVIDENCE
+Texture2D<float> MidCoverage : register(t1);
+Texture2D<float> MidDepth : register(t2);
+#endif
 SamplerState MidSampler : register(s0);
 
 struct PSInput {
@@ -15,7 +19,11 @@ struct PSInput {
 };
 
 struct PSOutput {
-    float4 color : SV_Target;
+    float4 color : SV_Target0;
+#ifdef VENPOD_TERRAIN_EVIDENCE
+    uint owner : SV_Target1;
+    float selectedDepth : SV_Target2;
+#endif
 };
 
 PSOutput main(PSInput input) {
@@ -44,6 +52,17 @@ PSOutput main(PSInput input) {
     const float3 aa = (n.rgb + s.rgb + e.rgb + w.rgb + c.rgb * 2.0f) / 6.0f;
     const float edge = smoothstep(0.025f, 0.10f, lumaRange);
     const float3 rgb = lerp(c.rgb, aa, edge * 0.45f);
+#ifdef VENPOD_TERRAIN_EVIDENCE
+    const float coverage =
+        MidCoverage.SampleLevel(MidSampler, uv, 0.0f);
+    const bool evidenceOwned =
+        coverage >= 0.999f && c.a >= 0.999f;
+    output.owner = evidenceOwned ? 2u : 0u;
+    output.selectedDepth =
+        evidenceOwned
+            ? MidDepth.SampleLevel(MidSampler, uv, 0.0f)
+            : 1.0f;
+#endif
     output.color = float4(saturate(rgb), c.a);
     return output;
 }

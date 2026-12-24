@@ -81,6 +81,12 @@ struct SparseSurfaceGpuConfig {
     bool compactStableDrawCommands = true;
     bool useGpuCull = true;
     bool incrementalMetadataAdds = false;
+    bool debugTopologyReadback = false;
+    std::filesystem::path debugTopologyRawDir;
+    uint32_t debugTopologyRawStartFrame = 0;
+    uint32_t debugTopologyRawIntervalFrames = 1;
+    uint32_t debugTopologyRawCount = 0;
+    uint32_t debugTopologyDropReadbackFrame = UINT32_MAX;
 };
 
 inline bool IsSparseSurfaceGpuPowerOfTwo(uint32_t value) {
@@ -440,7 +446,8 @@ public:
     void BeginFrame(
         uint32_t frameIndex,
         uint64_t completedFenceValue = 0,
-        uint64_t currentFrameFenceValue = 0);
+        uint64_t currentFrameFenceValue = 0,
+        uint64_t telemetryFrameIndex = 0);
     bool StageSnapshot(
         const Simulation::SparseSurfaceGpuSnapshot& snapshot,
         SparseSurfaceUploadTicket* outTicket = nullptr);
@@ -452,7 +459,10 @@ public:
         ID3D12GraphicsCommandList* commandList,
         const std::unordered_set<Simulation::BrickCoord, Simulation::BrickCoordHash>& excludedCoords,
         uint32_t* outExcludedDrawSlots = nullptr,
-        uint32_t* outCommandCount = nullptr);
+        uint32_t* outCommandCount = nullptr,
+        const std::unordered_map<Simulation::BrickCoord, float, Simulation::BrickCoordHash>*
+            partialDrawFractions = nullptr,
+        uint32_t* outPartialDrawSlots = nullptr);
     bool CopyFixedSlotFacesIntoCompactRanges(
         ID3D12GraphicsCommandList* commandList,
         ID3D12Resource* fixedSlotFaceBuffer,
@@ -480,8 +490,16 @@ public:
         float padding);
     void QueueGpuCullStatsReadback(ID3D12GraphicsCommandList* commandList, uint32_t frameIndex);
     bool RetireGpuCullStatsReadback(uint32_t frameIndex);
+    void QueueTopologyReadback(
+        ID3D12GraphicsCommandList* commandList,
+        uint32_t frameNumber,
+        ID3D12Resource* finalizedDrawArgs,
+        uint32_t finalizedDrawCount);
+    void RetireTopologyReadback(uint32_t frameIndex);
+    void RetireAllTopologyReadbacks();
 
     bool IsInitialized() const { return m_stats.initialized; }
+    void SetDebugStampFaceUploads(bool enabled) { m_debugStampFaceUploads = enabled; }
     const SparseSurfaceGpuStats& GetStats() const { return m_stats; }
     // Why the last StageDirtyPayloadSnapshot rejected (or "accepted"). Lets the mid-mesh
     // caller log exactly which precondition forced a full-StageSnapshot fallback.
@@ -500,6 +518,8 @@ public:
     bool TryGetBrickDebugInfo(
         const Simulation::BrickCoord& coord,
         SparseSurfaceGpuBrickDebugInfo* outInfo = nullptr) const;
+    uint32_t CollectDrawableCoords(
+        std::vector<Simulation::BrickCoord>& outCoords) const;
     bool TryClassifyBrickGpuCull(
         const Simulation::BrickCoord& coord,
         float cameraX,
@@ -522,10 +542,12 @@ public:
 
 private:
     Result<void> CreateVertexIdStream(ID3D12Device* device);
+    Result<void> CreateTopologyReadbackResources(ID3D12Device* device);
     void RebuildSurfaceRecordLookup();
 
     SparseSurfaceGpuConfig m_config;
     SparseSurfaceGpuStats m_stats;
+    bool m_debugStampFaceUploads = false;
     const char* m_lastDirtyStageRejectReason = "none";
     GPUBuffer m_faceBuffer;
     GPUBuffer m_rangeBuffer;
@@ -534,9 +556,30 @@ private:
     GPUBuffer m_surfaceRecordBuffer;
     GPUBuffer m_surfaceClusterBuffer;
     GPUBuffer m_drawCountBuffer;
+    UploadBuffer m_drawCountClearUpload;
     std::array<GPUBuffer, 3> m_cullStatsReadback;
     std::array<bool, 3> m_cullStatsReadbackPending = {};
     std::array<uint32_t, 3> m_cullStatsReadbackQueuedFrames = {};
+    struct TopologyReadbackSlot {
+        GPUBuffer readback;
+        uint32_t frame = 0;
+        uint64_t faceBytes = 0;
+        uint64_t drawBytes = 0;
+        uint64_t recordBytes = 0;
+        uint32_t faceCapacity = 0;
+        uint32_t drawCount = 0;
+        uint32_t recordCount = 0;
+        uint32_t finalizedDrawCountHint = 0;
+        uint32_t uploadedRecordCountHint = 0;
+        bool pending = false;
+        bool rawRequested = false;
+    };
+    std::array<TopologyReadbackSlot, 3> m_topologyReadbacks;
+    uint64_t m_topologyFaceOffset = 0;
+    uint64_t m_topologyDrawOffset = 0;
+    uint64_t m_topologyRecordOffset = 0;
+    uint64_t m_topologyReadbackBytes = 0;
+    uint32_t m_topologyRawQueued = 0;
     std::array<UploadBuffer, 3> m_uploadRing;
     UploadBuffer m_fallbackDrawArgsUpload;
     std::array<UploadBuffer, 3> m_cullConstantUploads;
@@ -569,6 +612,7 @@ private:
         Simulation::BrickCoordHash> m_payloadFaceMirrorByCoord;
     std::vector<uint8_t> m_drawSlotOccupied;
     std::vector<uint32_t> m_freeDrawSlots;
+    uint64_t m_currentTelemetryFrameIndex = 0;
     uint32_t m_activeUploadSlot = 0;
     uint64_t m_uploadWriteOffset = 0;
 };

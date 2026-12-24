@@ -590,11 +590,20 @@ bool SparseClipmapTileCache::Initialize(const SparseClipmapConfig& config) {
     m_asyncNoncriticalGenerationApplyMsLastFrame = 0.0f;
     m_persistentVoxelPumpWaitMsLastFrame = 0.0f;
     m_asyncNoncriticalGenerationWaitMsLastFrame = 0.0f;
+    m_heightPumpQueueMsLastFrame = 0.0f;
+    m_heightPumpDispatchMsLastFrame = 0.0f;
+    m_heightPumpJoinMsLastFrame = 0.0f;
+    m_heightPumpWorkerMaxMsLastFrame = 0.0f;
+    m_heightPumpGenerateMsLastFrame = 0.0f;
+    m_heightPumpCommitMsLastFrame = 0.0f;
+    m_heightPumpPendingTilesLastFrame = 0;
+    m_heightPumpWorkersLastFrame = 0;
     m_predictedVisibleAdmissionStatsFrame = 0u;
     m_lastStatsFrame = 0;
     m_pumpBudgetHitLastFrame = 0;
     m_prunedVoxelBacklogLastFrame = 0;
     m_effectivePumpBudgetMsLastFrame = 0.0f;
+    m_heightPumpLastNonzeroMsPerTile = 0.0f;
     m_dirtySerial = 1;
     m_heightDirtySerial = 1;
     m_voxelDirtySerial = 1;
@@ -953,7 +962,14 @@ bool SparseClipmapTileCache::TryQueueAsyncVoxelGeneration(
         (!visibleCritical && !config.asyncNoncriticalGeneration) ||
         policy.Config().asyncNoncriticalGenerationQueueMax == 0u ||
         policy.Config().sharedVoxelColumnCache ||
-        (m_edits && m_edits->EditedBrickCount() != 0u) ||
+        // Per-coord edit gate: the async worker generates pristine bricks (its
+        // generator has no edit store), so only bricks whose world AABB overlaps
+        // an edit overlay must stay on the edit-aware sync path. The old global
+        // "any edit anywhere" veto meant one brush stroke permanently disabled
+        // async generation world-wide — every ring recenter after that streamed
+        // at inline serial rates, and the raymarch showed miss-fallback pixels
+        // (blue valley-atmosphere low / black high) until bricks caught up.
+        VoxelBrickCoordIntersectsEditOverlays(coord, policy) ||
         (visibleCritical
             ? (!coordIsVisibleCritical && !(allowVisibleReservation && coordIsVisibleReservation))
             : coordIsVisibleCritical || coordIsVisibleReservation) ||
@@ -1020,8 +1036,9 @@ uint32_t SparseClipmapTileCache::QueueAsyncVoxelGenerationMatchingPriority(
             : config.asyncNoncriticalGeneration;
     if (!asyncAllowed ||
         config.asyncNoncriticalGenerationQueueMax == 0u ||
-        m_voxelGenerationQueue.empty() ||
-        (m_edits && m_edits->EditedBrickCount() != 0u)) {
+        m_voxelGenerationQueue.empty()) {
+        // No global edit veto here: TryQueueAsyncVoxelGeneration filters
+        // edit-overlapping coords per brick.
         return 0u;
     }
 
@@ -1397,9 +1414,14 @@ uint32_t SparseClipmapTileCache::ApplyAsyncNoncriticalVoxelGenerationCompletions
         }
         m_asyncNoncriticalGenerationWorkerMsLastFrame += result.workerMs;
 
-        const uint64_t currentEditRevision = m_edits ? m_edits->RevisionSerial() : 0ull;
-        const bool staleEditRevision = result.editRevision != currentEditRevision;
-        const bool editsActive = m_edits && m_edits->EditedBrickCount() != 0u;
+        // A pristine async result is correct for any brick that does not overlap
+        // an edit overlay NOW — edits elsewhere (or revision churn from physics
+        // settling) don't change this brick's content. Only overlapping bricks
+        // are discarded (they regen through the edit-aware path). The old
+        // `staleEditRevision || editsActive` blanket threw away every in-flight
+        // result once any edit existed, so post-edit streaming never recovered.
+        const bool overlapsEditsNow =
+            VoxelBrickCoordIntersectsEditOverlays(result.coord, policy);
         const bool stillVisibleCritical =
             m_visiblePriorityVoxelSet.find(result.coord) != m_visiblePriorityVoxelSet.end() ||
             m_asyncVisibleReservations.find(result.coord) !=
@@ -1408,8 +1430,7 @@ uint32_t SparseClipmapTileCache::ApplyAsyncNoncriticalVoxelGenerationCompletions
             !m_voxelInterestSet.empty() &&
             m_voxelInterestSet.find(result.coord) == m_voxelInterestSet.end() &&
             !(visibleCriticalResult && stillVisibleCritical);
-        if (staleEditRevision ||
-            editsActive ||
+        if (overlapsEditsNow ||
             noLongerInterested ||
             (visibleCriticalResult && !stillVisibleCritical)) {
             RemoveQueuedVoxelCoord(result.coord);
@@ -1680,6 +1701,35 @@ bool SparseClipmapTileCache::BrickIntersectsEditOverlays(
     return false;
 }
 
+bool SparseClipmapTileCache::VoxelBrickCoordIntersectsEditOverlays(
+    const SparseVoxelClipmapCoord& coord,
+    const SparseClipmapPolicy& policy) const
+{
+    if (!m_edits || m_edits->EditedBrickCount() == 0u) {
+        return false;
+    }
+    const auto rings = policy.BuildRings();
+    if (coord.ring < 0 || static_cast<uint32_t>(coord.ring) >= rings.size()) {
+        // Can't resolve the world AABB — treat as edited so it stays on the
+        // safe edit-aware sync path.
+        return true;
+    }
+    // Mirror GenerateVoxelBrickPayload's origin math exactly so the enqueue/apply
+    // gate and the generator agree on which bricks are edit-adjacent.
+    const SparseClipmapRing& ring = rings[static_cast<uint32_t>(coord.ring)];
+    const int32_t brickWorldSize = std::max(1, RoundToInt32Clamped(
+        static_cast<double>(ring.cellSize) * static_cast<double>(SPARSE_BRICK_SIZE)));
+    const int32_t originX = FloorToInt32Clamped(
+        static_cast<double>(coord.x) * static_cast<double>(brickWorldSize));
+    const int32_t originY = FloorToInt32Clamped(
+        static_cast<double>(coord.y) * static_cast<double>(brickWorldSize));
+    const int32_t originZ = FloorToInt32Clamped(
+        static_cast<double>(coord.z) * static_cast<double>(brickWorldSize));
+    return BrickIntersectsEditOverlays(
+        originX, originY, originZ, brickWorldSize,
+        std::max(1, RoundToInt32Clamped(ring.cellSize)));
+}
+
 uint32_t SparseClipmapTileCache::InvalidateEditedOverlays(
     const SparseEditStore& edits,
     const SparseClipmapPolicy& policy,
@@ -1742,6 +1792,23 @@ uint32_t SparseClipmapTileCache::InvalidateEditedOverlays(
                         const auto it = m_voxelSlotByCoord.find(coord);
                         if (it == m_voxelSlotByCoord.end() ||
                             it->second >= m_voxelBricks.size()) {
+                            // NEVER-RESIDENT brick in the edit footprint: a carve
+                            // can EXPOSE fully-interior bricks that were never
+                            // surface-bearing, so nothing ever requested them. The
+                            // raymarch then tunnels through the non-resident pages
+                            // to sky (blue/black void) and heals only as slow as
+                            // per-frame ray feedback DISCOVERS the missing bricks
+                            // layer by layer. We know the carve volume right here —
+                            // queue them proactively (front of queue, same shape as
+                            // QueueVoxelRenderFeedbackCoord) so the pump fills them
+                            // ahead of ray discovery.
+                            m_voxelInterestSet.insert(coord);
+                            if (m_queuedVoxelSet.insert(coord).second) {
+                                m_voxelGenerationQueue.push_front(coord);
+                                if (m_config.backlogAwarePump) {
+                                    m_voxelBacklogFirstFrame.emplace(coord, 0u);
+                                }
+                            }
                             continue;
                         }
                         const VoxelBrickPayload& brick = m_voxelBricks[it->second];
@@ -1899,6 +1966,13 @@ uint32_t SparseClipmapTileCache::PumpEditedHeightTileRegens(
         ++m_dirtySerial;
         ++m_heightDirtySerial;
         m_editHeightFramesSinceSerialBump = 0;
+        // Oscillator trace (Loop 110): edit-refresh cadence bump (global).
+        static const bool s_heightSerialTraceE =
+            std::getenv("VENPOD_HEIGHT_SERIAL_TRACE") != nullptr;
+        if (s_heightSerialTraceE) {
+            spdlog::info(
+                "HEIGHT_SERIAL_TRACE site=editRefresh drained={}", drained ? 1 : 0);
+        }
     }
     return regenerated;
 }
@@ -2034,7 +2108,38 @@ void SparseClipmapTileCache::UpdateInterest(
         m_lastInterestSignatureValid &&
         policy.Config().interestUpdateIntervalFrames > 1u &&
         frameIndex - m_lastInterestUpdateFrame < policy.Config().interestUpdateIntervalFrames;
-    if (m_lastInterestSignatureValid && (signature == m_lastInterestSignature || intervalReuse)) {
+    // Signature-churn hysteresis (Loop 101): under an edit-walk the quantized
+    // camera/velocity signature flip-flops across quantum boundaries, firing
+    // full rebuilds every 2-3 frames (~0.85ms/frame average, measured). Require
+    // a CHANGED signature to hold for one extra frame before it forces a
+    // rebuild — genuine motion still rebuilds (one frame later, under the
+    // 2-frame interval anyway); boundary oscillation reuses instead.
+    bool signatureChurnReuse = false;
+    if (m_lastInterestSignatureValid &&
+        !(signature == m_lastInterestSignature) &&
+        !intervalReuse) {
+        // Oscillation is sub-quantum by definition; a genuine fast move or
+        // teleport must rebuild NOW (the stale-origin-skip contract).
+        const float rebuildDx = cameraX - m_lastInterestRebuildCameraX;
+        const float rebuildDy = cameraY - m_lastInterestRebuildCameraY;
+        const float rebuildDz = cameraZ - m_lastInterestRebuildCameraZ;
+        const float rebuildDistSq =
+            rebuildDx * rebuildDx + rebuildDy * rebuildDy + rebuildDz * rebuildDz;
+        const bool smallMove = rebuildDistSq < (18.0f * 18.0f);
+        if (!smallMove) {
+            m_pendingInterestSignatureValid = false;
+        } else if (m_pendingInterestSignatureValid &&
+            signature == m_pendingInterestSignature) {
+            // Held for a second frame — let the rebuild proceed.
+            m_pendingInterestSignatureValid = false;
+        } else {
+            m_pendingInterestSignature = signature;
+            m_pendingInterestSignatureValid = true;
+            signatureChurnReuse = true;
+        }
+    }
+    if (m_lastInterestSignatureValid &&
+        (signature == m_lastInterestSignature || intervalReuse || signatureChurnReuse)) {
         m_interestReusedLastFrame = 1;
         const bool ciSigMatch = (signature == m_lastInterestSignature);
         const auto ciRefreshT0 = std::chrono::steady_clock::now();
@@ -2293,6 +2398,9 @@ void SparseClipmapTileCache::UpdateInterest(
     m_lastInterestSignature = signature;
     m_lastInterestSignatureValid = true;
     m_lastInterestUpdateFrame = frameIndex;
+    m_lastInterestRebuildCameraX = cameraX;
+    m_lastInterestRebuildCameraY = cameraY;
+    m_lastInterestRebuildCameraZ = cameraZ;
     if (ciProfile) {
         spdlog::info(
             "CLIPINTEREST frame={} reuse=none fullRebuild=1 interval={} setSize={}->{} voxelSize={}->{} "
@@ -2344,6 +2452,14 @@ uint32_t SparseClipmapTileCache::AllocateSlot(
     ++m_dirtySerial;
     ++m_heightDirtySerial;
     MarkHeightSlotDirty(bestSlot);
+    // Oscillator trace (Loop 110): slot reallocation churn.
+    static const bool s_heightSerialTraceA =
+        std::getenv("VENPOD_HEIGHT_SERIAL_TRACE") != nullptr;
+    if (s_heightSerialTraceA) {
+        spdlog::info(
+            "HEIGHT_SERIAL_TRACE site=allocSerial coord=({},{},{}) slot={}",
+            coord.ring, coord.x, coord.z, bestSlot);
+    }
     return bestSlot;
 }
 
@@ -2383,6 +2499,14 @@ uint32_t SparseClipmapTileCache::PumpGeneration(
     m_parallelVoxelPumpWallMsLastFrame = 0.0f;
     m_persistentVoxelPumpWaitMsLastFrame = 0.0f;
     m_asyncNoncriticalGenerationWaitMsLastFrame = 0.0f;
+    m_heightPumpQueueMsLastFrame = 0.0f;
+    m_heightPumpDispatchMsLastFrame = 0.0f;
+    m_heightPumpJoinMsLastFrame = 0.0f;
+    m_heightPumpWorkerMaxMsLastFrame = 0.0f;
+    m_heightPumpGenerateMsLastFrame = 0.0f;
+    m_heightPumpCommitMsLastFrame = 0.0f;
+    m_heightPumpPendingTilesLastFrame = 0;
+    m_heightPumpWorkersLastFrame = 0;
     if (policy.Config().sharedVoxelColumnCache) {
         m_sharedVoxelColumnCache.clear();
         m_sharedVoxelColumnCache.reserve(std::max<size_t>(
@@ -2397,8 +2521,8 @@ uint32_t SparseClipmapTileCache::PumpGeneration(
         policy.Config().backlogAwarePump ? policy.Config().pumpBudgetMs : 0.0f;
     // Phase 1 hard pump time budget: always enforced, cannot be bypassed by the
     // coverage-emergency path that zeroes pumpBudgetMs.
-    const float voxelPumpHardBudgetMs = policy.Config().voxelPumpHardBudgetMs;
-    const bool voxelPumpHardBudgetActive = voxelPumpHardBudgetMs > 0.0f;
+    const float pumpHardBudgetMs = policy.Config().voxelPumpHardBudgetMs;
+    const bool pumpHardBudgetActive = pumpHardBudgetMs > 0.0f;
     if (!policy.IsEnabled() || (maxHeightTiles == 0 && maxVoxelBricks == 0)) {
         RefreshStats();
         m_stats.pumpHeightMsLastFrame = 0.0f;
@@ -2409,6 +2533,28 @@ uint32_t SparseClipmapTileCache::PumpGeneration(
     const auto heightPumpStart = std::chrono::steady_clock::now();
     uint32_t generated = 0;
     uint32_t evicted = 0;
+    const bool parallelHeightPumpAllowed =
+        policy.Config().heightClipmapEnabled &&
+        policy.Config().parallelHeightPump &&
+        policy.Config().parallelVoxelPumpMaxWorkers > 1u;
+    uint32_t effectiveMaxHeightTiles = maxHeightTiles;
+    if (pumpHardBudgetActive) {
+        const uint32_t previousGeneratedHeight = m_stats.generatedTilesLastFrame;
+        const float previousHeightPumpMs = m_stats.pumpHeightMsLastFrame;
+        float heightMsPerTileEstimate = 0.0f;
+        if (previousGeneratedHeight != 0u && previousHeightPumpMs > 0.0f) {
+            heightMsPerTileEstimate =
+                previousHeightPumpMs / static_cast<float>(previousGeneratedHeight);
+        } else if (m_heightPumpLastNonzeroMsPerTile > 0.0f) {
+            heightMsPerTileEstimate = m_heightPumpLastNonzeroMsPerTile;
+        }
+        if (std::isfinite(heightMsPerTileEstimate) && heightMsPerTileEstimate > 0.0f) {
+            const uint32_t budgetTiles = std::max(
+                1u,
+                static_cast<uint32_t>(pumpHardBudgetMs / heightMsPerTileEstimate));
+            effectiveMaxHeightTiles = std::min(effectiveMaxHeightTiles, budgetTiles);
+        }
+    }
     // Height tile generation is the dominant clip-section pump cost on a moving camera:
     // GenerateTile runs tileSampleSide^2 (33x33 = ~1089) heavy SparseTerrainGenerator
     // HeightAt evaluations per tile, and a cell-cross enqueues a burst of tiles that
@@ -2419,18 +2565,15 @@ uint32_t SparseClipmapTileCache::PumpGeneration(
     // (they mutate shared maps); only the per-tile HeightAt work parallelizes. This is
     // coverage-neutral by construction: identical tiles, identical maxHeightTiles budget,
     // just off the single-thread critical path -- it cannot change which tiles stream.
-    const bool parallelHeightPumpAllowed =
-        policy.Config().heightClipmapEnabled &&
-        policy.Config().parallelHeightPump &&
-        policy.Config().parallelVoxelPumpMaxWorkers > 1u;
     if (parallelHeightPumpAllowed) {
         struct PendingHeightGeneration {
             SparseClipmapTileCoord coord;
             uint32_t slot = UINT32_MAX;
         };
         std::vector<PendingHeightGeneration> pendingHeight;
-        pendingHeight.reserve(maxHeightTiles);
-        while (!m_generationQueue.empty() && generated < maxHeightTiles) {
+        pendingHeight.reserve(effectiveMaxHeightTiles);
+        const auto heightQueueStart = std::chrono::steady_clock::now();
+        while (!m_generationQueue.empty() && generated < effectiveMaxHeightTiles) {
             const SparseClipmapTileCoord coord = m_generationQueue.front();
             m_generationQueue.pop_front();
             m_queuedSet.erase(coord);
@@ -2454,6 +2597,12 @@ uint32_t SparseClipmapTileCache::PumpGeneration(
             pendingHeight.push_back({coord, slot});
             ++generated;
         }
+        m_heightPumpQueueMsLastFrame =
+            ElapsedMs(heightQueueStart, std::chrono::steady_clock::now());
+        m_heightPumpPendingTilesLastFrame = static_cast<uint32_t>(
+            std::min<size_t>(
+                pendingHeight.size(),
+                static_cast<size_t>(std::numeric_limits<uint32_t>::max())));
         if (!pendingHeight.empty()) {
             const bool useHeightWorkers =
                 pendingHeight.size() >=
@@ -2463,45 +2612,96 @@ uint32_t SparseClipmapTileCache::PumpGeneration(
                       static_cast<uint32_t>(pendingHeight.size()),
                       policy.Config().parallelVoxelPumpMaxWorkers)
                 : 1u;
+            m_heightPumpWorkersLastFrame = heightWorkerCount;
+            const auto heightGenerateStart = std::chrono::steady_clock::now();
             if (heightWorkerCount <= 1u) {
+                const auto workerStart = std::chrono::steady_clock::now();
                 for (const PendingHeightGeneration& item : pendingHeight) {
                     GenerateTile(item.slot, policy);
                 }
+                const float workerMs =
+                    ElapsedMs(workerStart, std::chrono::steady_clock::now());
+                m_heightPumpWorkerMaxMsLastFrame = workerMs;
             } else {
                 std::vector<std::thread> heightWorkers;
+                std::vector<float> heightWorkerElapsedMs(heightWorkerCount, 0.0f);
                 heightWorkers.reserve(heightWorkerCount);
+                // WORK-STEALING distribution (atomic cursor), not contiguous
+                // count-chunks: per-tile cost skews ~50x across rings, so a
+                // static partition made the join wait on the unluckiest worker
+                // (the measured pumpHeight join wall) while the rest sat idle.
+                // Same fix the mid-mesh extractor's workStealExtract proved.
+                std::atomic<size_t> heightWorkCursor{0};
+                const auto dispatchStart = std::chrono::steady_clock::now();
                 for (uint32_t worker = 0u; worker < heightWorkerCount; ++worker) {
-                    heightWorkers.emplace_back([this, &pendingHeight, &policy, worker, heightWorkerCount]() {
-                        const size_t begin =
-                            (pendingHeight.size() * static_cast<size_t>(worker)) /
-                            static_cast<size_t>(heightWorkerCount);
-                        const size_t end =
-                            (pendingHeight.size() * static_cast<size_t>(worker + 1u)) /
-                            static_cast<size_t>(heightWorkerCount);
-                        for (size_t index = begin; index < end; ++index) {
+                    heightWorkers.emplace_back([this,
+                                                &pendingHeight,
+                                                &policy,
+                                                &heightWorkerElapsedMs,
+                                                &heightWorkCursor,
+                                                worker]() {
+                        const auto workerStart = std::chrono::steady_clock::now();
+                        for (;;) {
+                            const size_t index =
+                                heightWorkCursor.fetch_add(1, std::memory_order_relaxed);
+                            if (index >= pendingHeight.size()) {
+                                break;
+                            }
                             GenerateTile(pendingHeight[index].slot, policy);
                         }
+                        heightWorkerElapsedMs[worker] =
+                            ElapsedMs(workerStart, std::chrono::steady_clock::now());
                     });
                 }
+                m_heightPumpDispatchMsLastFrame =
+                    ElapsedMs(dispatchStart, std::chrono::steady_clock::now());
                 const uint64_t waitStartTicks = SDL_GetPerformanceCounter();
+                const auto joinStart = std::chrono::steady_clock::now();
                 for (std::thread& worker : heightWorkers) {
                     worker.join();
                 }
+                const float joinMs = ElapsedMs(joinStart, std::chrono::steady_clock::now());
+                m_heightPumpJoinMsLastFrame = joinMs;
                 m_persistentVoxelPumpWaitMsLastFrame += WaitTicksToMs(waitStartTicks);
+                for (float workerMs : heightWorkerElapsedMs) {
+                    m_heightPumpWorkerMaxMsLastFrame =
+                        std::max(m_heightPumpWorkerMaxMsLastFrame, workerMs);
+                }
             }
+            m_heightPumpGenerateMsLastFrame =
+                ElapsedMs(heightGenerateStart, std::chrono::steady_clock::now());
             // Single-threaded commit: publish slots + dirty marks in queue order.
+            const auto heightCommitStart = std::chrono::steady_clock::now();
             for (const PendingHeightGeneration& item : pendingHeight) {
                 m_slotByCoord[item.coord] = item.slot;
                 ++m_midMeshResidencyEpoch;  // residency changed -> invalidate per-tile LOD cache
                 ++m_dirtySerial;
                 ++m_heightDirtySerial;
                 MarkHeightSlotDirty(item.slot);
+                // Oscillator trace (Loop 110).
+                static const bool s_heightSerialTraceP =
+                    std::getenv("VENPOD_HEIGHT_SERIAL_TRACE") != nullptr;
+                if (s_heightSerialTraceP) {
+                    spdlog::info(
+                        "HEIGHT_SERIAL_TRACE site=parallelSerial coord=({},{},{}) slot={}",
+                        item.coord.ring, item.coord.x, item.coord.z, item.slot);
+                }
+            }
+            m_heightPumpCommitMsLastFrame =
+                ElapsedMs(heightCommitStart, std::chrono::steady_clock::now());
+            if (pumpHardBudgetActive && !m_generationQueue.empty()) {
+                const float elapsedMs =
+                    ElapsedMs(heightPumpStart, std::chrono::steady_clock::now());
+                if (elapsedMs >= pumpHardBudgetMs) {
+                    m_pumpBudgetHitLastFrame = 1;
+                }
             }
         }
     } else {
+        auto heightQueueStart = std::chrono::steady_clock::now();
         while (policy.Config().heightClipmapEnabled &&
                !m_generationQueue.empty() &&
-               generated < maxHeightTiles) {
+               generated < effectiveMaxHeightTiles) {
             const SparseClipmapTileCoord coord = m_generationQueue.front();
             m_generationQueue.pop_front();
             m_queuedSet.erase(coord);
@@ -2517,22 +2717,71 @@ uint32_t SparseClipmapTileCache::PumpGeneration(
             const bool wasFull = m_slotByCoord.size() >= m_tiles.size() && m_freeSlots.empty();
             const uint32_t slot = AllocateSlot(coord, frameIndex);
             if (slot == UINT32_MAX) {
+                m_heightPumpQueueMsLastFrame +=
+                    ElapsedMs(heightQueueStart, std::chrono::steady_clock::now());
                 break;
             }
             evicted += wasFull ? 1u : 0u;
             m_tiles[slot].record.coord = coord;
             m_tiles[slot].record.slot = slot;
             m_tiles[slot].record.lastTouchedFrame = frameIndex;
+            const auto beforeGenerate = std::chrono::steady_clock::now();
+            m_heightPumpQueueMsLastFrame +=
+                ElapsedMs(heightQueueStart, beforeGenerate);
+            ++m_heightPumpPendingTilesLastFrame;
+            m_heightPumpWorkersLastFrame = 1u;
+            const auto heightGenerateStart = std::chrono::steady_clock::now();
             GenerateTile(slot, policy);
+            const float generatedTileMs =
+                ElapsedMs(heightGenerateStart, std::chrono::steady_clock::now());
+            m_heightPumpGenerateMsLastFrame += generatedTileMs;
+            m_heightPumpWorkerMaxMsLastFrame =
+                std::max(m_heightPumpWorkerMaxMsLastFrame, generatedTileMs);
+            const auto heightCommitStart = std::chrono::steady_clock::now();
             m_slotByCoord[coord] = slot;
             ++m_midMeshResidencyEpoch;  // residency changed -> invalidate per-tile LOD cache
             ++generated;
             ++m_dirtySerial;
             ++m_heightDirtySerial;
             MarkHeightSlotDirty(slot);
+            // Oscillator trace (Loop 110): name the tiles that keep regenerating.
+            static const bool s_heightSerialTrace =
+                std::getenv("VENPOD_HEIGHT_SERIAL_TRACE") != nullptr;
+            if (s_heightSerialTrace) {
+                spdlog::info(
+                    "HEIGHT_SERIAL_TRACE site=pumpSerial coord=({},{},{}) slot={}",
+                    coord.ring, coord.x, coord.z, slot);
+            }
+            m_heightPumpCommitMsLastFrame +=
+                ElapsedMs(heightCommitStart, std::chrono::steady_clock::now());
+            if (pumpHardBudgetActive && !m_generationQueue.empty()) {
+                const float elapsedMs =
+                    ElapsedMs(heightPumpStart, std::chrono::steady_clock::now());
+                if (elapsedMs >= pumpHardBudgetMs) {
+                    m_pumpBudgetHitLastFrame = 1;
+                    break;
+                }
+            }
+            heightQueueStart = std::chrono::steady_clock::now();
+        }
+        if (generated == 0u) {
+            m_heightPumpQueueMsLastFrame +=
+                ElapsedMs(heightQueueStart, std::chrono::steady_clock::now());
         }
     }
     const auto heightPumpEnd = std::chrono::steady_clock::now();
+    const float heightPumpMsLastFrame = ElapsedMs(heightPumpStart, heightPumpEnd);
+    if (generated != 0u &&
+        std::isfinite(heightPumpMsLastFrame) &&
+        heightPumpMsLastFrame > 0.0f) {
+        m_heightPumpLastNonzeroMsPerTile =
+            heightPumpMsLastFrame / static_cast<float>(generated);
+    }
+    if (pumpHardBudgetActive &&
+        effectiveMaxHeightTiles < maxHeightTiles &&
+        !m_generationQueue.empty()) {
+        m_pumpBudgetHitLastFrame = 1;
+    }
 
     const auto voxelPumpStart = std::chrono::steady_clock::now();
     uint32_t generatedVoxel = 0;
@@ -2765,10 +3014,10 @@ uint32_t SparseClipmapTileCache::PumpGeneration(
         ++m_dirtySerial;
         ++m_voxelDirtySerial;
         MarkVoxelSlotDirty(slot);
-        if (voxelPumpHardBudgetActive && !m_voxelGenerationQueue.empty()) {
+        if (pumpHardBudgetActive && !m_voxelGenerationQueue.empty()) {
             const float elapsedMs =
                 ElapsedMs(voxelPumpStart, std::chrono::steady_clock::now());
-            if (elapsedMs >= voxelPumpHardBudgetMs) {
+            if (elapsedMs >= pumpHardBudgetMs) {
                 m_pumpBudgetHitLastFrame = 1;
                 break;
             }
@@ -2788,7 +3037,7 @@ uint32_t SparseClipmapTileCache::PumpGeneration(
     const auto voxelPumpEnd = std::chrono::steady_clock::now();
 
     RefreshStats(generated, evicted, generatedVoxel, evictedVoxel);
-    m_stats.pumpHeightMsLastFrame = ElapsedMs(heightPumpStart, heightPumpEnd);
+    m_stats.pumpHeightMsLastFrame = heightPumpMsLastFrame;
     m_stats.pumpVoxelMsLastFrame = ElapsedMs(voxelPumpStart, voxelPumpEnd);
     return generated + generatedVoxel;
 }
@@ -2868,7 +3117,10 @@ uint32_t SparseClipmapTileCache::PumpVoxelGenerationMatchingPriority(
     };
 
     const bool editOverlaysActive = m_edits && m_edits->EditedBrickCount() != 0u;
-    if (asyncQueueAllowed && !requireVisiblePriority && !editOverlaysActive) {
+    // Async queueing runs even with edits active: TryQueueAsyncVoxelGeneration
+    // filters edit-overlapping coords per brick, so pristine streaming continues
+    // world-wide while only the edited neighborhood stays sync.
+    if (asyncQueueAllowed && !requireVisiblePriority) {
         QueueAsyncVoxelGenerationMatchingPriority(false, frameIndex, policy);
         if (maxVoxelBricks == 0u) {
             return 0u;
@@ -4163,8 +4415,7 @@ uint32_t SparseClipmapTileCache::QueueAsyncVisibleReservationVoxelCoords(
     PruneAsyncVisibleReservations(frameIndex, staleFrames);
     if (reservationCoords.empty() ||
         !policy.Config().asyncVisibleCriticalGeneration ||
-        policy.Config().asyncNoncriticalGenerationQueueMax == 0u ||
-        (m_edits && m_edits->EditedBrickCount() != 0u)) {
+        policy.Config().asyncNoncriticalGenerationQueueMax == 0u) {
         return 0u;
     }
 
@@ -4175,6 +4426,11 @@ uint32_t SparseClipmapTileCache::QueueAsyncVisibleReservationVoxelCoords(
     for (const SparseVoxelClipmapCoord& coord : reservationCoords) {
         if (!m_voxelInterestSet.empty() &&
             m_voxelInterestSet.find(coord) == m_voxelInterestSet.end()) {
+            continue;
+        }
+        // Edit-overlapping bricks stay on the edit-aware sync path (per-coord
+        // gate, matching TryQueueAsyncVoxelGeneration).
+        if (VoxelBrickCoordIntersectsEditOverlays(coord, policy)) {
             continue;
         }
         if (m_voxelSlotByCoord.find(coord) != m_voxelSlotByCoord.end()) {
@@ -4362,7 +4618,7 @@ void SparseClipmapTileCache::GenerateTile(uint32_t slot, const SparseClipmapPoli
     // This tile's content is being regenerated (initial stream-in, edit-driven
     // regen, or eviction+reuse) - bump the version so the incremental mid-mesh
     // re-emits ONLY this tile instead of the whole monolith.
-    ++tile.meshContentVersion;
+    tile.meshContentVersion = ++m_midMeshContentSerial;
 
     // The mid-height mesh is PROCEDURAL BACKGROUND ONLY. It is a 2.5D heightfield
     // and cannot represent a 3D brush edit (overhang, carve, floating voxel) - an
@@ -4632,22 +4888,6 @@ void SparseClipmapTileCache::UpdateVoxelInterest(
         !m_voxelInterestSet.empty() &&
         ringCount > voxelInterestRebuildRingsPerFrame;
 
-    std::deque<SparseVoxelClipmapCoord> previousVoxelQueue;
-    std::unordered_set<SparseVoxelClipmapCoord, SparseVoxelClipmapCoordHash> previousVoxelInterestSet;
-    if (policy.Config().drainReuseDiagnostics || budgetedVoxelInterestRebuild) {
-        previousVoxelInterestSet = m_voxelInterestSet;
-    }
-    if (backlogAwarePump) {
-        previousVoxelQueue.swap(m_voxelGenerationQueue);
-        m_queuedVoxelSet.clear();
-    }
-    m_voxelInterestSet.clear();
-    if (!backlogAwarePump) {
-        m_voxelGenerationQueue.clear();
-        m_queuedVoxelSet.clear();
-        m_voxelBacklogFirstFrame.clear();
-    }
-
     // Pick the contiguous (wrapping) block of rings to rebuild this frame. The cursor
     // persists across frames so successive crosses sweep every ring in turn; while the
     // cursor has not yet covered the whole clipmap the rebuild is "in progress" and the
@@ -4676,10 +4916,54 @@ void SparseClipmapTileCache::UpdateVoxelInterest(
     }
     m_voxelInterestRingsRebuiltLastFrame = ringsRebuiltThisFrame;
 
+    std::deque<SparseVoxelClipmapCoord> previousVoxelQueue;
+    std::unordered_set<SparseVoxelClipmapCoord, SparseVoxelClipmapCoordHash> previousVoxelInterestSet;
+    if (policy.Config().drainReuseDiagnostics) {
+        previousVoxelInterestSet = m_voxelInterestSet;
+    }
+    if (backlogAwarePump) {
+        previousVoxelQueue.swap(m_voxelGenerationQueue);
+        m_queuedVoxelSet.clear();
+    }
+    if (budgetedVoxelInterestRebuild) {
+        for (auto it = m_voxelInterestSet.begin(); it != m_voxelInterestSet.end();) {
+            const uint32_t coordRing =
+                it->ring >= 0 ? static_cast<uint32_t>(it->ring) : 0u;
+            if (coordRing < rebuildThisRing.size() && rebuildThisRing[coordRing] != 0u) {
+                it = m_voxelInterestSet.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    } else {
+        m_voxelInterestSet.clear();
+    }
+    if (!backlogAwarePump) {
+        m_voxelGenerationQueue.clear();
+        m_queuedVoxelSet.clear();
+        m_voxelBacklogFirstFrame.clear();
+    }
+    if (budgetedVoxelInterestRebuild) {
+        for (const SparseVoxelClipmapCoord& coord : m_voxelInterestSet) {
+            auto existing = m_voxelSlotByCoord.find(coord);
+            if (existing != m_voxelSlotByCoord.end()) {
+                m_voxelBricks[existing->second].lastTouchedFrame = frameIndex;
+                continue;
+            }
+            if (m_queuedVoxelSet.insert(coord).second) {
+                m_voxelGenerationQueue.push_back(coord);
+                ++m_backlogVoxelEnqueuedLastFrame;
+                if (backlogAwarePump) {
+                    m_voxelBacklogFirstFrame.emplace(coord, frameIndex);
+                }
+            }
+        }
+    }
+
     for (uint32_t ring = 0; ring < rings.size(); ++ring) {
         if (ring < rebuildThisRing.size() && rebuildThisRing[ring] == 0u) {
-            // Carried ring: its coords are re-emitted below from the prior interest
-            // set. Skip the (expensive) candidate scan entirely.
+            // Carried ring: its coords stayed in m_voxelInterestSet above. Skip the
+            // expensive candidate scan entirely.
             continue;
         }
         const float brickWorldSize = std::max(1.0f, rings[ring].cellSize * static_cast<float>(SPARSE_BRICK_SIZE));
@@ -5225,37 +5509,6 @@ void SparseClipmapTileCache::UpdateVoxelInterest(
             m_voxelInterestCandidateMaxRingAttemptsLastFrame = std::max(
                 m_voxelInterestCandidateMaxRingAttemptsLastFrame,
                 ringCandidateAttempts);
-        }
-    }
-
-    // Carried rings (budgeted rebuild): re-emit the prior interest coords for every
-    // ring we deliberately skipped this frame. This is pure hash work -- no terrain
-    // scan, no candidate sort -- so it is cheap, and it keeps those rings fully
-    // covered with their last-known (>= correct) coords until their turn to refresh.
-    if (budgetedVoxelInterestRebuild) {
-        for (const SparseVoxelClipmapCoord& coord : previousVoxelInterestSet) {
-            const uint32_t coordRing =
-                coord.ring >= 0 ? static_cast<uint32_t>(coord.ring) : 0u;
-            if (coordRing < rebuildThisRing.size() && rebuildThisRing[coordRing] != 0u) {
-                // This ring was freshly rebuilt above; its coords are already emitted
-                // (and may legitimately differ from the prior set).
-                continue;
-            }
-            if (!m_voxelInterestSet.insert(coord).second) {
-                continue;
-            }
-            auto existing = m_voxelSlotByCoord.find(coord);
-            if (existing != m_voxelSlotByCoord.end()) {
-                m_voxelBricks[existing->second].lastTouchedFrame = frameIndex;
-                continue;
-            }
-            if (m_queuedVoxelSet.insert(coord).second) {
-                m_voxelGenerationQueue.push_back(coord);
-                ++m_backlogVoxelEnqueuedLastFrame;
-                if (backlogAwarePump) {
-                    m_voxelBacklogFirstFrame.emplace(coord, frameIndex);
-                }
-            }
         }
     }
 
@@ -6072,12 +6325,33 @@ void SparseClipmapTileCache::GenerateVoxelBrickPayload(
                 std::min(posZColumn.height, negZColumn.height));
             ColumnSample* maxFootprintColumn = &centerColumn;
             float maxFootprintColumnHeight = centerColumn.height;
+            // MIN column + submerged fraction (Loop 96): backs the LOD-consistent
+            // water rule below. Same candidate array/order as max; strict '<'
+            // keeps the first on ties (GPU port mirrors this exactly).
+            ColumnSample* minFootprintColumn = &centerColumn;
+            float minFootprintColumnHeight = centerColumn.height;
+            uint32_t footprintColumnCount = 0u;
+            uint32_t footprintSubmergedCount = 0u;
             for (ColumnSample* candidate : footprintColumns) {
-                if (candidate && candidate->height > maxFootprintColumnHeight) {
+                if (!candidate) {
+                    continue;
+                }
+                ++footprintColumnCount;
+                if (candidate->height < static_cast<float>(SEA_LEVEL_Y)) {
+                    ++footprintSubmergedCount;
+                }
+                if (candidate->height > maxFootprintColumnHeight) {
                     maxFootprintColumn = candidate;
                     maxFootprintColumnHeight = candidate->height;
                 }
+                if (candidate->height < minFootprintColumnHeight) {
+                    minFootprintColumn = candidate;
+                    minFootprintColumnHeight = candidate->height;
+                }
             }
+            const bool footprintMajoritySubmerged =
+                footprintSubmergedCount != 0u &&
+                footprintSubmergedCount * 2u >= footprintColumnCount;
 
             for (uint8_t y = 0; y < SPARSE_BRICK_SIZE; ++y) {
                 const int32_t worldY = worldYByLocal[y];
@@ -6152,12 +6426,44 @@ void SparseClipmapTileCache::GenerateVoxelBrickPayload(
                         material = Utils::UnpackMaterial(voxel);
                     }
                 }
+                // LOD-consistent water EXISTENCE (Loop 96): pools narrower than a
+                // coarse cell render water at fine rings but the coarse center
+                // sample misses the pit -> water pops in/out at ring transitions
+                // during motion (user-visible blue flickers). Resample from the
+                // MINIMUM footprint column, but ONLY when submerged columns are
+                // the MAJORITY of the footprint — that bound is what separates
+                // this from the rejected any-neighbor-dip rule (see below): a
+                // majority-submerged cell is mostly water at fine resolution, so
+                // coarse water is the more faithful LOD, and the worst-case
+                // water-over-land error is under half a cell.
+                if (!clusteredCoarseAirEditForCell &&
+                    ring.cellSize > 1.5f &&
+                    material != Utils::Material::Water &&
+                    footprintMajoritySubmerged &&
+                    cellMinWorldY <= SEA_LEVEL_Y &&
+                    cellMaxWorldY > FloorToInt32Clamped(minFootprintColumnHeight)) {
+                    voxel = sampleColumnCellVoxel(
+                        *minFootprintColumn,
+                        worldXMinByLocal[x],
+                        worldXMaxByLocal[x],
+                        cellMinWorldY,
+                        cellMaxWorldY,
+                        worldZMinByLocal[z],
+                        worldZMaxByLocal[z],
+                        std::clamp(
+                            worldY,
+                            SaturatingAddInt32(
+                                FloorToInt32Clamped(minFootprintColumnHeight), 1),
+                            static_cast<int32_t>(SEA_LEVEL_Y)));
+                    material = Utils::UnpackMaterial(voxel);
+                }
                 // Preserve generated shoreline land in mixed coarse cells.
                 // The water volume case is already handled in sampleColumnCellVoxel()
                 // when the sampled column is actually submerged. Converting sand to
                 // water just because a neighboring footprint column dips below sea
                 // level makes the lower LOD draw water over land until exact sparse
-                // surface pages stream in.
+                // surface pages stream in. (The majority-submerged rule above is
+                // the deliberate, bounded exception to this.)
                 if (!hasEditedCells &&
                     ring.cellSize > 1.5f &&
                     material == Utils::Material::Stone) {
@@ -6770,6 +7076,10 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
     HEIGHTAT_SCOPE("BuildMidHeightSurfaceSnapshot");
     outSnapshot = {};
     m_lastMidMeshDeferredTiles = 0;
+    m_lastMidMeshNeighborStitchPendingTiles = 0;
+    m_lastMidMeshVisibleSuppressedNewCoords.clear();
+    m_lastMidMeshVisibleSuppressedDirtyCoords.clear();
+    m_lastMidMeshHeldChildCoords.clear();
     if (buildConfig.emitDirtyPayload) {
         ++m_midMeshBuildCounter;
     }
@@ -6860,6 +7170,152 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
     // measure of the extractMs reduction region delivers (the editing-tail cost). Sum per build.
     double drrRegionTimeMs = 0.0, drrFullRefTimeMs = 0.0;
 
+    struct MidMeshWaveTraceBin {
+        uint32_t resident = 0;
+        uint32_t emitted = 0;
+        uint64_t faces = 0;
+        uint32_t dirty = 0;
+        uint32_t removed = 0;
+        uint32_t culled = 0;
+        uint32_t preExtract = 0;
+        uint32_t reExtract = 0;
+        uint32_t deferred = 0;
+        uint32_t lodMerged = 0;
+        uint32_t childSuppressed = 0;
+        uint32_t missNew = 0;
+        uint32_t missRecenter = 0;
+        uint32_t missLod = 0;
+        uint32_t missContent = 0;
+        uint32_t missChild = 0;
+        uint32_t missBuildVer = 0;
+    };
+    const bool traceWave = buildConfig.debugWaveTrace;
+    const uint32_t traceBinSize = std::max(32u, buildConfig.debugWaveTraceBinSize);
+    const uint32_t traceMaxBins = std::clamp(buildConfig.debugWaveTraceMaxBins, 1u, 128u);
+    std::vector<MidMeshWaveTraceBin> traceBins(traceWave ? traceMaxBins : 0u);
+    std::unordered_map<BrickCoord, uint32_t, BrickCoordHash> traceCurrentBins;
+    if (traceWave) {
+        traceCurrentBins.reserve(m_midMeshEmittedCoords.size() + 32u);
+    }
+    auto traceDistanceBinForTile = [&](const TilePayload& tile, uint32_t cellSizeForTile) -> uint32_t {
+        if (!traceWave && !buildConfig.debugDrawTrace) {
+            return 0u;
+        }
+        const uint32_t tileWorldSize = cellSizeForTile * cellCount;
+        const float tileCenterX =
+            static_cast<float>(tile.record.originX) + static_cast<float>(tileWorldSize) * 0.5f;
+        const float tileCenterZ =
+            static_cast<float>(tile.record.originZ) + static_cast<float>(tileWorldSize) * 0.5f;
+        const float dx = tileCenterX - buildConfig.cameraX;
+        const float dz = tileCenterZ - buildConfig.cameraZ;
+        const float edgeDistance = std::max(
+            0.0f,
+            std::sqrt(dx * dx + dz * dz) - static_cast<float>(tileWorldSize) * 0.70711f);
+        return std::min(traceMaxBins - 1u, static_cast<uint32_t>(edgeDistance / static_cast<float>(traceBinSize)));
+    };
+    auto edgeDistanceForTile = [&](const TilePayload& tile, uint32_t cellSizeForTile) -> float {
+        const uint32_t tileWorldSize = cellSizeForTile * cellCount;
+        const float tileCenterX =
+            static_cast<float>(tile.record.originX) + static_cast<float>(tileWorldSize) * 0.5f;
+        const float tileCenterZ =
+            static_cast<float>(tile.record.originZ) + static_cast<float>(tileWorldSize) * 0.5f;
+        const float dx = tileCenterX - buildConfig.cameraX;
+        const float dz = tileCenterZ - buildConfig.cameraZ;
+        return std::max(
+            0.0f,
+            std::sqrt(dx * dx + dz * dz) - static_cast<float>(tileWorldSize) * 0.70711f);
+    };
+    auto tileVisibleInCameraView = [&](const TilePayload& tile, uint32_t cellSizeForTile) -> bool {
+        const uint32_t tileWorldSize = cellSizeForTile * cellCount;
+        const float centerX =
+            static_cast<float>(tile.record.originX) + static_cast<float>(tileWorldSize) * 0.5f;
+        const float centerZ =
+            static_cast<float>(tile.record.originZ) + static_cast<float>(tileWorldSize) * 0.5f;
+        const float radius =
+            std::sqrt(static_cast<float>(tileWorldSize) * static_cast<float>(tileWorldSize) * 2.0f) * 0.5f +
+            std::max(0.0f, buildConfig.suppressVisibleDirtyUploadPadding);
+        const float verticalRadius =
+            radius + std::max(256.0f, buildConfig.cameraHeightAboveTerrain + 128.0f);
+        const float relX = centerX - buildConfig.cameraX;
+        const float relY = -buildConfig.cameraY;
+        const float relZ = centerZ - buildConfig.cameraZ;
+        const float viewX =
+            relX * buildConfig.rightX + relY * buildConfig.rightY + relZ * buildConfig.rightZ;
+        const float viewY =
+            relX * buildConfig.upX + relY * buildConfig.upY + relZ * buildConfig.upZ;
+        const float viewZ =
+            relX * buildConfig.forwardX + relY * buildConfig.forwardY + relZ * buildConfig.forwardZ;
+        if (viewZ < -radius) {
+            return false;
+        }
+        const float z = std::max(viewZ, 1.0f);
+        const float xLimit = z * tanHalfFov * std::max(0.1f, buildConfig.aspectRatio) + radius;
+        const float yLimit = z * tanHalfFov + verticalRadius;
+        return std::abs(viewX) <= xLimit && std::abs(viewY) <= yLimit;
+    };
+    auto suppressDirtyRedrawForTile = [&](const TilePayload& tile, uint32_t cellSizeForTile) -> bool {
+        return buildConfig.debugDisableDirtyRedraw ||
+            (buildConfig.debugSuppressNearDirtyUpload &&
+             buildConfig.debugSuppressNearDirtyUploadDistance > 0.0f &&
+             edgeDistanceForTile(tile, cellSizeForTile) < buildConfig.debugSuppressNearDirtyUploadDistance);
+    };
+    enum MidMeshTraceCause : uint32_t {
+        kMidMeshTraceCauseNone = 0u,
+        kMidMeshTraceCauseNew = 1u,
+        kMidMeshTraceCauseRecenter = 2u,
+        kMidMeshTraceCauseContent = 3u,
+        kMidMeshTraceCauseLod = 4u,
+        kMidMeshTraceCauseChild = 5u,
+        kMidMeshTraceCauseBuildVer = 6u,
+        kMidMeshTraceCauseGpuNew = 7u,
+        kMidMeshTraceCausePending = 8u
+    };
+    auto traceCauseName = [](uint32_t cause) -> const char* {
+        switch (cause) {
+        case kMidMeshTraceCauseNew: return "new";
+        case kMidMeshTraceCauseRecenter: return "recenter";
+        case kMidMeshTraceCauseContent: return "content";
+        case kMidMeshTraceCauseLod: return "lod";
+        case kMidMeshTraceCauseChild: return "child";
+        case kMidMeshTraceCauseBuildVer: return "buildver";
+        case kMidMeshTraceCauseGpuNew: return "gpu-new";
+        case kMidMeshTraceCausePending: return "pending";
+        default: return "none";
+        }
+    };
+    const bool traceDraw = buildConfig.debugDrawTrace;
+    const uint32_t traceDrawMaxRows =
+        std::clamp(buildConfig.debugDrawTraceMaxRows, 16u, 4096u);
+    std::unordered_map<BrickCoord, uint32_t, BrickCoordHash> traceDirtyCauseByCoord;
+    if (traceDraw) {
+        traceDirtyCauseByCoord.reserve(128u);
+    }
+    std::unordered_set<BrickCoord, BrickCoordHash> visibleSuppressedDirtyCoords;
+    if (buildConfig.emitDirtyPayload && buildConfig.suppressVisibleDirtyUpload) {
+        visibleSuppressedDirtyCoords.reserve(128u);
+    }
+    std::unordered_set<BrickCoord, BrickCoordHash>
+        neighborClosureSuppressedDirtyCoords;
+    if (buildConfig.emitDirtyPayload &&
+        buildConfig.debugNeighborStitchAtomicClosure) {
+        neighborClosureSuppressedDirtyCoords.reserve(128u);
+    }
+    uint32_t visibleSuppressedNewUploads = 0;
+    uint32_t visibleSuppressedDirtyUploads = 0;
+    struct MidMeshDrawTraceEntry {
+        BrickCoord coord{};
+        uint32_t bin = 0;
+        uint64_t signature = 0;
+        uint32_t faceCount = 0;
+        uint32_t mergeCells = 0;
+        uint32_t childMask = 0;
+        uint32_t directionMask = 0;
+    };
+    std::vector<MidMeshDrawTraceEntry> traceDrawEntries;
+    if (traceDraw) {
+        traceDrawEntries.reserve(m_tiles.size());
+    }
+
     struct SurfaceBlock {
         bool present = false;
         bool solid = false;
@@ -6867,6 +7323,36 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
         int32_t height = 0;
         uint8_t material = Utils::Material::Air;
     };
+
+    struct NeighborStitchTileState {
+        const TilePayload* tile = nullptr;
+        uint32_t cellSize = 0;
+        uint32_t mergeCells = 1;
+        uint32_t childMask = 0;
+        bool childResident[4] = { false, false, false, false };
+        bool shouldEmit = false;
+        bool tileDrawable = false;
+        bool gpuDrawable = false;
+    };
+    std::unordered_map<
+        SparseClipmapTileCoord,
+        NeighborStitchTileState,
+        SparseClipmapTileCoordHash> neighborStitchStateByCoord;
+    std::unordered_map<
+        BrickCoord,
+        MidMeshNeighborDrawableIdentity,
+        BrickCoordHash> neighborStitchGpuDrawableIdentities;
+    if (buildConfig.debugNeighborStitch &&
+        buildConfig.debugNeighborStitchDrawableIdentities) {
+        neighborStitchGpuDrawableIdentities.reserve(
+            buildConfig.debugNeighborStitchDrawableIdentities->size());
+        for (const MidMeshNeighborDrawableIdentity& identity :
+             *buildConfig.debugNeighborStitchDrawableIdentities) {
+            neighborStitchGpuDrawableIdentities.emplace(
+                identity.coord,
+                identity);
+        }
+    }
 
     auto distanceCullBounds = [&](float centerX, float centerZ, float radius) -> bool {
         if (!effCullDistanceEnabled) {
@@ -6995,7 +7481,7 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
     // XZ regions we therefore emit NO mesh cells, so the raymarch owns them and the
     // edit renders crisply from the same voxel data the brush wrote (the legacy
     // clean-edit invariant), instead of the mesh drawing torn/stale surface on top.
-    struct EditXzBox { int32_t minX, minZ, maxX, maxZ; };
+    struct EditXzBox { int32_t minX, minZ, maxX, maxZ; int32_t minY, maxY; };
     std::vector<EditXzBox> editXzBoxes;
     if (m_edits && m_edits->EditedBrickCount() != 0u) {
         editXzBoxes.reserve(m_edits->EditedBrickCount());
@@ -7008,8 +7494,11 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
             // only its real footprint, so the mesh hole hugs the carve and the
             // raymarch/mesh seam sits at the carve rim instead of a brick edge
             // (which left ragged slivers of stale terrain around the carve).
+            // The Y bounds are tracked too: suppression must be Y-AWARE (an edit
+            // floating in the air must not delete the terrain mesh below it).
             uint8_t minLocalX = SPARSE_BRICK_SIZE - 1u, minLocalZ = SPARSE_BRICK_SIZE - 1u;
             uint8_t maxLocalX = 0u, maxLocalZ = 0u;
+            uint8_t minLocalY = SPARSE_BRICK_SIZE - 1u, maxLocalY = 0u;
             for (const auto& [localIndex, packedVoxel] : overlay.voxels) {
                 (void)packedVoxel;
                 const LocalVoxelCoord local = LocalVoxelFromIndex(localIndex);
@@ -7017,21 +7506,31 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
                 maxLocalX = std::max(maxLocalX, local.x);
                 minLocalZ = std::min(minLocalZ, local.z);
                 maxLocalZ = std::max(maxLocalZ, local.z);
+                minLocalY = std::min(minLocalY, local.y);
+                maxLocalY = std::max(maxLocalY, local.y);
             }
             EditXzBox box{};
-            int32_t y = 0;
             if (TryWorldVoxelFromBrickLocal(overlay.coord.x, minLocalX, &box.minX) &&
                 TryWorldVoxelFromBrickLocal(overlay.coord.z, minLocalZ, &box.minZ) &&
                 TryWorldVoxelFromBrickLocal(overlay.coord.x, maxLocalX, &box.maxX) &&
                 TryWorldVoxelFromBrickLocal(overlay.coord.z, maxLocalZ, &box.maxZ) &&
-                TryWorldVoxelFromBrickLocal(overlay.coord.y, 0, &y)) {
+                TryWorldVoxelFromBrickLocal(overlay.coord.y, minLocalY, &box.minY) &&
+                TryWorldVoxelFromBrickLocal(overlay.coord.y, maxLocalY, &box.maxY)) {
                 editXzBoxes.push_back(box);
             }
         });
     }
-    auto cellInEditFootprint = [&](int32_t x0, int32_t z0, int32_t x1, int32_t z1) -> bool {
+    // Y-AWARE footprint test: an edit suppresses a mesh cell only when its Y range
+    // intersects the cell's SURFACE band [surfY0, surfY1]. XZ-only suppression
+    // (the old rule) punched permanent holes in the ground mesh below mid-air
+    // brush strokes -- holes the voxel layers never backfill beyond the mid-voxel
+    // ring, which rendered as corrupted/broken terrain under every air edit.
+    auto cellInEditFootprint = [&](
+        int32_t x0, int32_t z0, int32_t x1, int32_t z1,
+        int32_t surfY0, int32_t surfY1) -> bool {
         for (const EditXzBox& b : editXzBoxes) {
-            if (b.minX <= x1 && b.maxX >= x0 && b.minZ <= z1 && b.maxZ >= z0) {
+            if (b.minX <= x1 && b.maxX >= x0 && b.minZ <= z1 && b.maxZ >= z0 &&
+                b.minY <= surfY1 && b.maxY >= surfY0) {
                 return true;
             }
         }
@@ -7042,13 +7541,140 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
     // per-tile content/LOD/child-residency keys) that changes a tile's emitted
     // faces. Constant per session in practice, but keying on it keeps the cache
     // correct if water/terrace/LOD config is toggled at runtime.
-    const uint32_t midMeshBuildVersion =
+    const uint32_t childHandoffMode = std::min(2u, buildConfig.childHandoffMode);
+    const bool childHandoffGate = childHandoffMode != 0u;
+    const uint32_t midMeshBuildVersion = (
         (side & 0xFFu) |
         ((terraceStep & 0xFFu) << 8) |
         ((lodBaseMerge & 0x3Fu) << 16) |
         ((lodMaxMerge & 0x3Fu) << 22) |
         (buildConfig.lodEnabled ? (1u << 28) : 0u) |
-        (buildConfig.emitWater ? (1u << 29) : 0u);
+        (buildConfig.emitWater ? (1u << 29) : 0u) |
+        ((childHandoffMode & 0x3u) << 30)) ^
+        (buildConfig.debugNeighborStitch ? 0x13579BDFu : 0u);
+
+    const bool finerSuppressionValid =
+        std::abs(m_config.ringGrowthFactor - 2.0f) < 0.01f;
+    auto tileWouldEmitForCurrentCull = [&](const TilePayload& tile) -> bool {
+        if (tile.record.slot == UINT32_MAX ||
+            tile.packedSamples.size() < sampleCount ||
+            tile.record.cellSize <= 0.0f) {
+            return false;
+        }
+        const uint32_t tileCellSize = static_cast<uint32_t>(std::max(
+            1,
+            RoundToInt32Clamped(tile.record.cellSize)));
+        const uint32_t tileWorldSize = tileCellSize * cellCount;
+        return !blockCullBounds(
+            tile.record.originX,
+            tile.record.originZ,
+            tileWorldSize,
+            tileWorldSize);
+    };
+    auto tileHasRenderReadyMidMesh = [&](const TilePayload& tile, const SparseClipmapTileCoord& coord) -> bool {
+        return
+            tile.record.slot != UINT32_MAX &&
+            tile.record.coord == coord &&
+            tile.record.cellSize > 0.0f &&
+            tile.packedSamples.size() >= sampleCount &&
+            tile.meshCacheValid &&
+            !tile.meshCacheFaces.empty() &&
+            tile.meshCacheContentVersion == tile.meshContentVersion &&
+            tile.meshCacheBuildVersion == midMeshBuildVersion &&
+            tile.meshCacheOriginX == tile.record.originX &&
+            tile.meshCacheOriginZ == tile.record.originZ &&
+            tile.meshCacheRing == tile.record.coord.ring;
+    };
+
+    std::unordered_set<SparseClipmapTileCoord, SparseClipmapTileCoordHash> childHandoffParentOwners;
+    std::unordered_map<SparseClipmapTileCoord, uint32_t, SparseClipmapTileCoordHash> childHandoffMaskByParentCoord;
+    if (childHandoffGate && finerSuppressionValid) {
+        childHandoffParentOwners.reserve(m_tiles.size());
+        childHandoffMaskByParentCoord.reserve(m_tiles.size());
+        for (const TilePayload& parentTile : m_tiles) {
+            if (parentTile.record.coord.ring <= 0 ||
+                !tileWouldEmitForCurrentCull(parentTile)) {
+                continue;
+            }
+            const SparseClipmapTileCoord parentCoord = parentTile.record.coord;
+            childHandoffParentOwners.insert(parentCoord);
+
+            uint32_t readyMask = 0u;
+            for (int32_t dz = 0; dz <= 1; ++dz) {
+                for (int32_t dx = 0; dx <= 1; ++dx) {
+                    const SparseClipmapTileCoord childCoord{
+                        parentCoord.ring - 1,
+                        SaturatingAddInt32(parentCoord.x, parentCoord.x) + dx,
+                        SaturatingAddInt32(parentCoord.z, parentCoord.z) + dz
+                    };
+                    const auto childIt = m_slotByCoord.find(childCoord);
+                    if (childIt == m_slotByCoord.end() ||
+                        childIt->second >= m_tiles.size()) {
+                        continue;
+                    }
+                    const TilePayload& childTile = m_tiles[childIt->second];
+                    if (tileHasRenderReadyMidMesh(childTile, childCoord)) {
+                        readyMask |= 1u << static_cast<uint32_t>(dz * 2 + dx);
+                    }
+                }
+            }
+            if (childHandoffMode == 2u && readyMask != 0xFu) {
+                readyMask = 0u;
+            }
+            if (readyMask != 0u) {
+                childHandoffMaskByParentCoord.emplace(parentCoord, readyMask);
+            }
+        }
+    }
+    auto childHeldByCoarserParent = [&](const TilePayload& tile) -> bool {
+        if (!childHandoffGate ||
+            !finerSuppressionValid ||
+            tile.record.coord.ring < 0 ||
+            static_cast<uint32_t>(tile.record.coord.ring + 1) >= std::max<uint32_t>(1u, m_config.ringCount)) {
+            return false;
+        }
+        const SparseClipmapTileCoord parentCoord{
+            tile.record.coord.ring + 1,
+            FloorDiv2Int32(tile.record.coord.x),
+            FloorDiv2Int32(tile.record.coord.z)
+        };
+        if (childHandoffParentOwners.find(parentCoord) == childHandoffParentOwners.end()) {
+            return false;
+        }
+        const int32_t baseX = SaturatingAddInt32(parentCoord.x, parentCoord.x);
+        const int32_t baseZ = SaturatingAddInt32(parentCoord.z, parentCoord.z);
+        const int32_t childDx = tile.record.coord.x - baseX;
+        const int32_t childDz = tile.record.coord.z - baseZ;
+        if (childDx < 0 || childDx > 1 || childDz < 0 || childDz > 1) {
+            return false;
+        }
+        const uint32_t childBit =
+            1u << static_cast<uint32_t>(childDz * 2 + childDx);
+        const auto maskIt = childHandoffMaskByParentCoord.find(parentCoord);
+        const uint32_t yieldedMask =
+            maskIt != childHandoffMaskByParentCoord.end() ? maskIt->second : 0u;
+        return (yieldedMask & childBit) == 0u;
+    };
+    auto traceMix = [](uint64_t h, uint64_t v) -> uint64_t {
+        h ^= v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+        return h;
+    };
+    auto drawTraceSignature = [&](const TilePayload& tile, uint32_t faceCount, uint32_t directionMask) -> uint64_t {
+        uint64_t h = 1469598103934665603ull;
+        h = traceMix(h, tile.meshCacheContentVersion);
+        h = traceMix(h, tile.meshCacheMergeCells);
+        h = traceMix(h, tile.meshCacheChildMask);
+        h = traceMix(h, tile.meshCacheBuildVersion);
+        h = traceMix(h, faceCount);
+        h = traceMix(h, directionMask);
+        h = traceMix(h, static_cast<uint32_t>(tile.meshCacheMinX));
+        h = traceMix(h, static_cast<uint32_t>(tile.meshCacheMinY));
+        h = traceMix(h, static_cast<uint32_t>(tile.meshCacheMinZ));
+        h = traceMix(h, static_cast<uint32_t>(tile.meshCacheMaxX));
+        h = traceMix(h, static_cast<uint32_t>(tile.meshCacheMaxY));
+        h = traceMix(h, static_cast<uint32_t>(tile.meshCacheMaxZ));
+        return h;
+    };
 
     // Loop 2C (FPS tail): dirty-region extraction. An edit dirties a few cells but the extractor
     // re-meshes the WHOLE tile (~all cellCount^2 blocks). When emRegionOut != nullptr, the extractor
@@ -7076,7 +7702,8 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
         uint32_t childMask,
         bool anyChildResident,
         const bool* childResident,
-        uint32_t cellSize) -> bool
+        uint32_t cellSize,
+        uint64_t neighborSignature) -> bool
     {
         // Loop E (extraction parallel-scaling): the pre-pass workers each reserve+move a face
         // vector per tile -> per-tile malloc/free on the GLOBAL heap, which serializes 14 workers
@@ -7094,8 +7721,13 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
         const uint32_t blockCountPerAxis = (cellCount + mergeCells - 1u) / mergeCells;
         tileFaces.reserve(static_cast<size_t>(blockCountPerAxis) * static_cast<size_t>(blockCountPerAxis) * 3u);
 
-        auto sampleAt = [&](uint32_t x, uint32_t z) -> uint32_t {
-            return tile.packedSamples[std::min(x, side - 1u) + std::min(z, side - 1u) * side];
+        auto sampleAt = [&](
+            const TilePayload& source,
+            uint32_t x,
+            uint32_t z) -> uint32_t {
+            return source.packedSamples[
+                std::min(x, side - 1u) +
+                std::min(z, side - 1u) * side];
         };
         auto cellWorldX = [&](uint32_t x) -> int32_t {
             return SaturatingAddInt32(
@@ -7108,7 +7740,12 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
                 static_cast<int32_t>(static_cast<int64_t>(z) * static_cast<int64_t>(cellSize)));
         };
 
-        auto aggregateSamples = [&](uint32_t x0, uint32_t z0, uint32_t x1, uint32_t z1) -> SurfaceBlock {
+        auto aggregateSamplesFrom = [&](
+            const TilePayload& source,
+            uint32_t x0,
+            uint32_t z0,
+            uint32_t x1,
+            uint32_t z1) -> SurfaceBlock {
             SurfaceBlock block;
             x0 = std::min(x0, side - 1u);
             z0 = std::min(z0, side - 1u);
@@ -7122,7 +7759,7 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
             uint8_t waterMaterial = Utils::Material::Water;
             for (uint32_t z = z0; z < z1; ++z) {
                 for (uint32_t x = x0; x < x1; ++x) {
-                    const uint32_t sample = sampleAt(x, z);
+                    const uint32_t sample = sampleAt(source, x, z);
                     const uint8_t material = UnpackMidHeightSurfaceSampleMaterial(sample);
                     if (!buildConfig.emitWater && material == Utils::Material::Water) {
                         continue;
@@ -7176,8 +7813,137 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
             }
             return block;
         };
+        auto aggregateSamples = [&](
+            uint32_t x0,
+            uint32_t z0,
+            uint32_t x1,
+            uint32_t z1) -> SurfaceBlock {
+            return aggregateSamplesFrom(tile, x0, z0, x1, z1);
+        };
+
+        auto prepareNeighborBlock = [&](
+            const NeighborStitchTileState& state,
+            uint32_t x0,
+            uint32_t z0,
+            uint32_t x1,
+            uint32_t z1,
+            SurfaceBlock& outBlock) -> bool {
+            const bool prospectiveDrawable =
+                state.tileDrawable ||
+                (buildConfig.debugNeighborStitchAtomicClosure &&
+                 state.shouldEmit);
+            if (!state.tile ||
+                !prospectiveDrawable ||
+                (!state.gpuDrawable &&
+                 !buildConfig.debugNeighborStitchAtomicClosure)) {
+                return false;
+            }
+            outBlock =
+                aggregateSamplesFrom(*state.tile, x0, z0, x1, z1);
+            const int32_t worldX = SaturatingAddInt32(
+                state.tile->record.originX,
+                static_cast<int32_t>(
+                    static_cast<int64_t>(x0) * state.cellSize));
+            const int32_t worldZ = SaturatingAddInt32(
+                state.tile->record.originZ,
+                static_cast<int32_t>(
+                    static_cast<int64_t>(z0) * state.cellSize));
+            const uint32_t width = (x1 - x0) * state.cellSize;
+            const uint32_t depth = (z1 - z0) * state.cellSize;
+            if (!outBlock.present) {
+                if (!buildConfig.emitWater) {
+                    return false;
+                }
+                outBlock.present = true;
+                outBlock.solid = false;
+                outBlock.water = true;
+                outBlock.height =
+                    QuantizeMidHeightSurfaceY(SEA_LEVEL_Y, terraceStep);
+                outBlock.material = Utils::Material::Water;
+            }
+            // The neighbor's submitted mesh freezes its own extraction-time cull
+            // basis. Applying the current owner's cull basis here can reject a
+            // neighbor top that is already drawable, while the cache signature
+            // still reports a hit on later camera frames. Stitch against the
+            // neighbor's owned sample domain; the current block remains culled by
+            // the normal block loop below.
+            if ((state.childMask & 0xFu) != 0u) {
+                const uint32_t midCell = x0 + (x1 - x0) / 2u;
+                const uint32_t midCellZ = z0 + (z1 - z0) / 2u;
+                const uint32_t qx =
+                    (midCell * 2u >= cellCount) ? 1u : 0u;
+                const uint32_t qz =
+                    (midCellZ * 2u >= cellCount) ? 1u : 0u;
+                if (state.childResident[qz * 2u + qx]) {
+                    return false;
+                }
+            }
+            bool cellWithinBackfillReach = true;
+            if (!editXzBoxes.empty() &&
+                buildConfig.editSuppressMaxDistance > 0.0f) {
+                const float centerX =
+                    static_cast<float>(worldX) +
+                    static_cast<float>(width) * 0.5f;
+                const float centerZ =
+                    static_cast<float>(worldZ) +
+                    static_cast<float>(depth) * 0.5f;
+                const float dx = centerX - buildConfig.cameraX;
+                const float dz = centerZ - buildConfig.cameraZ;
+                const float maxD = buildConfig.editSuppressMaxDistance;
+                cellWithinBackfillReach =
+                    dx * dx + dz * dz <= maxD * maxD;
+            }
+            if (!editXzBoxes.empty() && cellWithinBackfillReach) {
+                const bool yAware =
+                    buildConfig.editSuppressYAware &&
+                    !buildConfig.editStrokeLiveWindow;
+                const int32_t editSurfBand =
+                    static_cast<int32_t>(terraceStep) +
+                    std::max(4, static_cast<int32_t>(state.cellSize));
+                const int32_t surfY0 = yAware
+                    ? SaturatingAddInt32(
+                          outBlock.height,
+                          -editSurfBand)
+                    : std::numeric_limits<int32_t>::min() / 2;
+                const int32_t surfY1 = yAware
+                    ? SaturatingAddInt32(
+                          outBlock.height,
+                          editSurfBand)
+                    : std::numeric_limits<int32_t>::max() / 2;
+                if (cellInEditFootprint(
+                        worldX,
+                        worldZ,
+                        SaturatingAddInt32(
+                            worldX,
+                            static_cast<int32_t>(width)),
+                        SaturatingAddInt32(
+                            worldZ,
+                            static_cast<int32_t>(depth)),
+                        surfY0,
+                        surfY1)) {
+                    return false;
+                }
+            }
+            return true;
+        };
 
         bool faceBudgetOk = true;
+        auto blockOwnedByResidentChild = [&](
+            uint32_t x0,
+            uint32_t z0,
+            uint32_t x1,
+            uint32_t z1) -> bool {
+            if (!anyChildResident) {
+                return false;
+            }
+            const uint32_t midCell = x0 + (x1 - x0) / 2u;
+            const uint32_t midCellZ = z0 + (z1 - z0) / 2u;
+            const uint32_t qx =
+                (midCell * 2u >= cellCount) ? 1u : 0u;
+            const uint32_t qz =
+                (midCellZ * 2u >= cellCount) ? 1u : 0u;
+            return childResident[qz * 2u + qx];
+        };
         for (uint32_t z = 0; z < cellCount && faceBudgetOk; z += mergeCells) {
             const uint32_t zEnd = std::min(cellCount, z + mergeCells);
             for (uint32_t x = 0; x < cellCount && faceBudgetOk; x += mergeCells) {
@@ -7188,15 +7954,57 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
                      z >= emRegionZ1 || zEnd <= emRegionZ0)) {
                     continue;
                 }
+                SurfaceBlock block = aggregateSamples(x, z, xEnd, zEnd);
                 // Skip mid-mesh cells over brush edits: emit no top, no riser, no
                 // all-air fill, so the voxel raymarch renders the live edit there.
+                // Y-AWARE: only cells whose SURFACE band the edit actually touches
+                // are suppressed; an edit floating above (or buried far below) the
+                // surface leaves the terrain mesh intact. The band widens with the
+                // ring cell size (a coarse cell aggregates sloped terrain) plus the
+                // terrace quantization step. All-air cells (no surface) keep the
+                // old any-XZ-overlap rule -- there is no terrain there to protect.
+                // Backfill bound: only yield cells to the raymarch where an
+                // edit-aware renderer exists to own them (near-exact + mid-
+                // voxel reach). Beyond it, keep the procedural mesh -- a
+                // stale-solid surface at range beats a ghost hole showing
+                // the far fallback (the "translucent ribbon" artifact).
+                bool cellWithinBackfillReach = true;
                 if (!editXzBoxes.empty() &&
-                    cellInEditFootprint(
-                        cellWorldX(x), cellWorldZ(z),
-                        cellWorldX(xEnd), cellWorldZ(zEnd))) {
-                    continue;
+                    buildConfig.editSuppressMaxDistance > 0.0f) {
+                    const float cellCenterX =
+                        0.5f * (static_cast<float>(cellWorldX(x)) +
+                                static_cast<float>(cellWorldX(xEnd)));
+                    const float cellCenterZ =
+                        0.5f * (static_cast<float>(cellWorldZ(z)) +
+                                static_cast<float>(cellWorldZ(zEnd)));
+                    const float dx = cellCenterX - buildConfig.cameraX;
+                    const float dz = cellCenterZ - buildConfig.cameraZ;
+                    const float maxD = buildConfig.editSuppressMaxDistance;
+                    cellWithinBackfillReach = dx * dx + dz * dz <= maxD * maxD;
                 }
-                SurfaceBlock block = aggregateSamples(x, z, xEnd, zEnd);
+                if (!editXzBoxes.empty() && cellWithinBackfillReach) {
+                    // Live stroke window: while the brush is active, suppress the
+                    // whole column (permissive) so the raymarch shows the live
+                    // stroke; the Y-aware rule heals the mesh after the window.
+                    const bool yAware = buildConfig.editSuppressYAware &&
+                        !buildConfig.editStrokeLiveWindow &&
+                        block.present;
+                    const int32_t editSurfBand =
+                        static_cast<int32_t>(terraceStep) +
+                        std::max(4, static_cast<int32_t>(cellSize));
+                    const int32_t surfY0 = yAware
+                        ? SaturatingAddInt32(block.height, -editSurfBand)
+                        : std::numeric_limits<int32_t>::min() / 2;
+                    const int32_t surfY1 = yAware
+                        ? SaturatingAddInt32(block.height, editSurfBand)
+                        : std::numeric_limits<int32_t>::max() / 2;
+                    if (cellInEditFootprint(
+                            cellWorldX(x), cellWorldZ(z),
+                            cellWorldX(xEnd), cellWorldZ(zEnd),
+                            surfY0, surfY1)) {
+                        continue;
+                    }
+                }
                 if (!block.present) {
                     // ALL-AIR FOOTPRINT FILL (Codex-traced #1 hole mechanism): a merged
                     // footprint whose samples are all Air used to emit NOTHING — no top,
@@ -7227,14 +8035,8 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
                 // if the finer child tile there is resident, IT renders this area at
                 // higher detail; emitting the coarse block too plants a monolith/wall
                 // over it. (Border skirts on the child tile seal the seam.)
-                if (anyChildResident) {
-                    const uint32_t midCell = x + (xEnd - x) / 2u;
-                    const uint32_t midCellZ = z + (zEnd - z) / 2u;
-                    const uint32_t qx = (midCell * 2u >= cellCount) ? 1u : 0u;
-                    const uint32_t qz = (midCellZ * 2u >= cellCount) ? 1u : 0u;
-                    if (childResident[qz * 2u + qx]) {
-                        continue;
-                    }
+                if (blockOwnedByResidentChild(x, z, xEnd, zEnd)) {
+                    continue;
                 }
                 const uint32_t voxel =
                     PackMidHeightSurfaceVoxel(block.material, worldX, block.height, worldZ);
@@ -7260,7 +8062,9 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
                 // showing through. Seal them with fixed-depth outward skirts on border
                 // footprints (the standard clipmap crack fix; the extra quads sit against
                 // or inside neighboring terrain and are invisible head-on).
-                if (!block.water) {
+                if (!block.water &&
+                    !buildConfig.debugDisableSkirts &&
+                    !buildConfig.debugNeighborStitch) {
                     // Water tops all sit at the (globally uniform) sea level, so water-water
                     // borders can't crack — and a water skirt hangs below the surface as a
                     // visible dark wall (judge-flagged). Skirts are for SOLID blocks only.
@@ -7338,8 +8142,450 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
                     return true;
                 };
 
+                auto emitNeighborStitch = [&](
+                    bool positiveX,
+                    uint32_t segmentStart,
+                    uint32_t segmentEnd) -> bool {
+                    const int32_t boundaryPlane = positiveX
+                        ? SaturatingAddInt32(
+                              tile.record.originX,
+                              static_cast<int32_t>(
+                                  static_cast<uint64_t>(cellCount) *
+                                  cellSize))
+                        : SaturatingAddInt32(
+                              tile.record.originZ,
+                              static_cast<int32_t>(
+                                  static_cast<uint64_t>(cellCount) *
+                                  cellSize));
+                    const int32_t segmentWorldStart =
+                        SaturatingAddInt32(
+                            positiveX
+                                ? tile.record.originZ
+                                : tile.record.originX,
+                            static_cast<int32_t>(
+                                static_cast<uint64_t>(segmentStart) *
+                                cellSize));
+                    const int32_t segmentWorldEnd =
+                        SaturatingAddInt32(
+                            positiveX
+                                ? tile.record.originZ
+                                : tile.record.originX,
+                            static_cast<int32_t>(
+                                static_cast<uint64_t>(segmentEnd) *
+                                cellSize));
+                    for (const auto& [neighborCoord, state] :
+                         neighborStitchStateByCoord) {
+                        if (!state.tile ||
+                            state.tile == &tile ||
+                            state.cellSize == 0u ||
+                            state.cellSize != cellSize ||
+                            state.mergeCells == 0u) {
+                            continue;
+                        }
+                        const int32_t neighborOrigin =
+                            positiveX
+                            ? state.tile->record.originZ
+                            : state.tile->record.originX;
+                        const int32_t neighborBoundaryOrigin =
+                            positiveX
+                            ? state.tile->record.originX
+                            : state.tile->record.originZ;
+                        if (neighborBoundaryOrigin != boundaryPlane) {
+                            continue;
+                        }
+                        const int32_t neighborWorldEnd =
+                            SaturatingAddInt32(
+                                neighborOrigin,
+                                static_cast<int32_t>(
+                                    static_cast<uint64_t>(cellCount) *
+                                    state.cellSize));
+                        int32_t cursor = std::max(
+                            segmentWorldStart,
+                            neighborOrigin);
+                        const int32_t overlapEnd = std::min(
+                            segmentWorldEnd,
+                            neighborWorldEnd);
+                        while (cursor < overlapEnd) {
+                            const uint32_t neighborCell =
+                                static_cast<uint32_t>(
+                                    static_cast<uint64_t>(
+                                        cursor - neighborOrigin) /
+                                    state.cellSize);
+                        const uint32_t neighborBlockStart =
+                            (neighborCell / state.mergeCells) *
+                            state.mergeCells;
+                        const uint32_t neighborBlockEnd = std::min(
+                            cellCount,
+                            neighborBlockStart + state.mergeCells);
+                            const int32_t neighborBlockWorldEnd =
+                                SaturatingAddInt32(
+                                    neighborOrigin,
+                                    static_cast<int32_t>(
+                                        static_cast<uint64_t>(
+                                            neighborBlockEnd) *
+                                        state.cellSize));
+                            const int32_t pieceEnd =
+                                std::min(
+                                    overlapEnd,
+                                    neighborBlockWorldEnd);
+                            if (pieceEnd <= cursor) {
+                                return false;
+                            }
+                        SurfaceBlock neighborBlock;
+                        const bool neighborEmits = positiveX
+                            ? prepareNeighborBlock(
+                                  state,
+                                  0u,
+                                  neighborBlockStart,
+                                  std::min(
+                                      cellCount,
+                                      state.mergeCells),
+                                  neighborBlockEnd,
+                                  neighborBlock)
+                            : prepareNeighborBlock(
+                                  state,
+                                  neighborBlockStart,
+                                  0u,
+                                  neighborBlockEnd,
+                                  std::min(
+                                      cellCount,
+                                  state.mergeCells),
+                                  neighborBlock);
+                        if (neighborEmits &&
+                            block.height != neighborBlock.height) {
+                            const int32_t lowTopY =
+                                std::min(
+                                    block.height,
+                                    neighborBlock.height) + 1;
+                            const uint32_t riserHeight =
+                                static_cast<uint32_t>(
+                                    std::abs(
+                                        block.height -
+                                        neighborBlock.height));
+                            const bool currentHigher =
+                                block.height > neighborBlock.height;
+                            const int32_t pieceOffset =
+                                cursor;
+                            const uint32_t pieceSpan =
+                                static_cast<uint32_t>(
+                                    pieceEnd - cursor);
+                            const SparseFaceDirection direction =
+                                positiveX
+                                ? (currentHigher
+                                    ? SparseFaceDirection::PosX
+                                    : SparseFaceDirection::NegX)
+                                : (currentHigher
+                                    ? SparseFaceDirection::PosZ
+                                    : SparseFaceDirection::NegZ);
+                            const int32_t riserX = positiveX
+                                ? boundaryPlane
+                                : pieceOffset;
+                            const int32_t riserZ = positiveX
+                                ? pieceOffset
+                                : boundaryPlane;
+                            if (!emitRiser(
+                                    direction,
+                                    riserX,
+                                    riserZ,
+                                    lowTopY,
+                                    pieceSpan,
+                                    riserHeight,
+                                    currentHigher
+                                        ? block.material
+                                        : neighborBlock.material)) {
+                                return false;
+                            }
+                        }
+                        cursor = pieceEnd;
+                    }
+                    }
+                    return true;
+                };
+
+                auto emitCoarserNeighborStitch = [&](
+                    bool axisX,
+                    bool positiveSide,
+                    uint32_t segmentStart,
+                    uint32_t segmentEnd) -> bool {
+                    const int32_t boundaryPlane =
+                        axisX
+                        ? (positiveSide
+                            ? SaturatingAddInt32(
+                                  tile.record.originX,
+                                  static_cast<int32_t>(
+                                      static_cast<uint64_t>(cellCount) *
+                                      cellSize))
+                            : tile.record.originX)
+                        : (positiveSide
+                            ? SaturatingAddInt32(
+                                  tile.record.originZ,
+                                  static_cast<int32_t>(
+                                      static_cast<uint64_t>(cellCount) *
+                                      cellSize))
+                            : tile.record.originZ);
+                    const int32_t segmentWorldStart =
+                        SaturatingAddInt32(
+                            axisX
+                                ? tile.record.originZ
+                                : tile.record.originX,
+                            static_cast<int32_t>(
+                                static_cast<uint64_t>(segmentStart) *
+                                cellSize));
+                    const int32_t segmentWorldEnd =
+                        SaturatingAddInt32(
+                            axisX
+                                ? tile.record.originZ
+                                : tile.record.originX,
+                            static_cast<int32_t>(
+                                static_cast<uint64_t>(segmentEnd) *
+                                cellSize));
+                    int32_t cursor = segmentWorldStart;
+                    while (cursor < segmentWorldEnd) {
+                        const NeighborStitchTileState* bestState = nullptr;
+                        SurfaceBlock bestBlock;
+                        int32_t bestPieceEnd = segmentWorldEnd;
+                        for (const auto& [neighborCoord, state] :
+                             neighborStitchStateByCoord) {
+                            (void)neighborCoord;
+                            if (!state.tile ||
+                                state.tile == &tile ||
+                                state.cellSize <= cellSize ||
+                                state.mergeCells == 0u) {
+                                continue;
+                            }
+                            const int32_t axisOrigin =
+                                axisX
+                                ? state.tile->record.originX
+                                : state.tile->record.originZ;
+                            const int32_t axisEnd =
+                                SaturatingAddInt32(
+                                    axisOrigin,
+                                    static_cast<int32_t>(
+                                        static_cast<uint64_t>(cellCount) *
+                                        state.cellSize));
+                            const int32_t outsideCoordinate =
+                                positiveSide
+                                ? boundaryPlane
+                                : SaturatingAddInt32(boundaryPlane, -1);
+                            if (outsideCoordinate < axisOrigin ||
+                                outsideCoordinate >= axisEnd) {
+                                continue;
+                            }
+                            const uint32_t axisCell =
+                                static_cast<uint32_t>(
+                                    static_cast<uint64_t>(
+                                        outsideCoordinate - axisOrigin) /
+                                    state.cellSize);
+                            const uint32_t axisBlockStart =
+                                (axisCell / state.mergeCells) *
+                                state.mergeCells;
+                            const uint32_t axisBlockEnd =
+                                std::min(
+                                    cellCount,
+                                    axisBlockStart + state.mergeCells);
+                            const int32_t axisBlockWorldStart =
+                                SaturatingAddInt32(
+                                    axisOrigin,
+                                    static_cast<int32_t>(
+                                        static_cast<uint64_t>(
+                                            axisBlockStart) *
+                                        state.cellSize));
+                            const int32_t axisBlockWorldEnd =
+                                SaturatingAddInt32(
+                                    axisOrigin,
+                                    static_cast<int32_t>(
+                                        static_cast<uint64_t>(
+                                            axisBlockEnd) *
+                                        state.cellSize));
+                            if ((positiveSide &&
+                                 axisBlockWorldStart != boundaryPlane) ||
+                                (!positiveSide &&
+                                 axisBlockWorldEnd != boundaryPlane)) {
+                                continue;
+                            }
+
+                            const int32_t perpendicularOrigin =
+                                axisX
+                                ? state.tile->record.originZ
+                                : state.tile->record.originX;
+                            const int32_t perpendicularEnd =
+                                SaturatingAddInt32(
+                                    perpendicularOrigin,
+                                    static_cast<int32_t>(
+                                        static_cast<uint64_t>(cellCount) *
+                                        state.cellSize));
+                            if (cursor < perpendicularOrigin ||
+                                cursor >= perpendicularEnd) {
+                                continue;
+                            }
+                            const uint32_t perpendicularCell =
+                                static_cast<uint32_t>(
+                                    static_cast<uint64_t>(
+                                        cursor - perpendicularOrigin) /
+                                    state.cellSize);
+                            const uint32_t perpendicularBlockStart =
+                                (perpendicularCell /
+                                 state.mergeCells) *
+                                state.mergeCells;
+                            const uint32_t perpendicularBlockEnd =
+                                std::min(
+                                    cellCount,
+                                    perpendicularBlockStart +
+                                        state.mergeCells);
+                            const int32_t perpendicularBlockWorldEnd =
+                                SaturatingAddInt32(
+                                    perpendicularOrigin,
+                                    static_cast<int32_t>(
+                                        static_cast<uint64_t>(
+                                            perpendicularBlockEnd) *
+                                        state.cellSize));
+                            const int32_t pieceEnd =
+                                std::min(
+                                    segmentWorldEnd,
+                                    perpendicularBlockWorldEnd);
+                            if (pieceEnd <= cursor) {
+                                continue;
+                            }
+                            SurfaceBlock neighborBlock;
+                            const bool neighborEmits =
+                                axisX
+                                ? prepareNeighborBlock(
+                                      state,
+                                      axisBlockStart,
+                                      perpendicularBlockStart,
+                                      axisBlockEnd,
+                                      perpendicularBlockEnd,
+                                      neighborBlock)
+                                : prepareNeighborBlock(
+                                      state,
+                                      perpendicularBlockStart,
+                                      axisBlockStart,
+                                      perpendicularBlockEnd,
+                                      axisBlockEnd,
+                                      neighborBlock);
+                            if (!neighborEmits ||
+                                (bestState &&
+                                 bestState->cellSize <=
+                                     state.cellSize)) {
+                                continue;
+                            }
+                            bestState = &state;
+                            bestBlock = neighborBlock;
+                            bestPieceEnd = pieceEnd;
+                        }
+                        if (!bestState) {
+                            break;
+                        }
+                        if (block.height != bestBlock.height) {
+                            const int32_t lowTopY =
+                                std::min(
+                                    block.height,
+                                    bestBlock.height) + 1;
+                            const uint32_t riserHeight =
+                                static_cast<uint32_t>(
+                                    std::abs(
+                                        block.height -
+                                        bestBlock.height));
+                            const bool currentHigher =
+                                block.height > bestBlock.height;
+                            SparseFaceDirection direction;
+                            if (axisX) {
+                                direction =
+                                    currentHigher == positiveSide
+                                    ? SparseFaceDirection::PosX
+                                    : SparseFaceDirection::NegX;
+                            } else {
+                                direction =
+                                    currentHigher == positiveSide
+                                    ? SparseFaceDirection::PosZ
+                                    : SparseFaceDirection::NegZ;
+                            }
+                            const int32_t riserX =
+                                axisX ? boundaryPlane : cursor;
+                            const int32_t riserZ =
+                                axisX ? cursor : boundaryPlane;
+                            if (!emitRiser(
+                                    direction,
+                                    riserX,
+                                    riserZ,
+                                    lowTopY,
+                                    static_cast<uint32_t>(
+                                        bestPieceEnd - cursor),
+                                    riserHeight,
+                                    currentHigher
+                                        ? block.material
+                                        : bestBlock.material)) {
+                                return false;
+                            }
+                        }
+                        cursor = bestPieceEnd;
+                    }
+                    return true;
+                };
+
+                if (buildConfig.debugNeighborStitch &&
+                    xEnd >= cellCount &&
+                    !emitNeighborStitch(true, z, zEnd)) {
+                    faceBudgetOk = false;
+                    break;
+                }
+                if (buildConfig.debugNeighborStitch &&
+                    x == 0u &&
+                    !emitCoarserNeighborStitch(
+                        true,
+                        false,
+                        z,
+                        zEnd)) {
+                    faceBudgetOk = false;
+                    break;
+                }
+                if (buildConfig.debugNeighborStitch &&
+                    xEnd >= cellCount &&
+                    !emitCoarserNeighborStitch(
+                        true,
+                        true,
+                        z,
+                        zEnd)) {
+                    faceBudgetOk = false;
+                    break;
+                }
+                if (buildConfig.debugNeighborStitch &&
+                    z == 0u &&
+                    !emitCoarserNeighborStitch(
+                        false,
+                        false,
+                        x,
+                        xEnd)) {
+                    faceBudgetOk = false;
+                    break;
+                }
+                if (buildConfig.debugNeighborStitch &&
+                    zEnd >= cellCount &&
+                    !emitCoarserNeighborStitch(
+                        false,
+                        true,
+                        x,
+                        xEnd)) {
+                    faceBudgetOk = false;
+                    break;
+                }
+                if (buildConfig.debugNeighborStitch &&
+                    zEnd >= cellCount &&
+                    !emitNeighborStitch(false, x, xEnd)) {
+                    faceBudgetOk = false;
+                    break;
+                }
+
                 const SurfaceBlock rightBlock = aggregateSamples(xEnd, z, xEnd + mergeCells, zEnd);
-                if (rightBlock.present && block.height != rightBlock.height) {
+                if (xEnd < cellCount &&
+                    !(buildConfig.debugNeighborStitch &&
+                      blockOwnedByResidentChild(
+                          xEnd,
+                          z,
+                          std::min(cellCount, xEnd + mergeCells),
+                          zEnd)) &&
+                    rightBlock.present &&
+                    block.height != rightBlock.height) {
                     const int32_t lowTopY = std::min(block.height, rightBlock.height) + 1;
                     const uint32_t riserHeight =
                         static_cast<uint32_t>(std::abs(block.height - rightBlock.height));
@@ -7358,7 +8604,15 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
                 }
 
                 const SurfaceBlock forwardBlock = aggregateSamples(x, zEnd, xEnd, zEnd + mergeCells);
-                if (forwardBlock.present && block.height != forwardBlock.height) {
+                if (zEnd < cellCount &&
+                    !(buildConfig.debugNeighborStitch &&
+                      blockOwnedByResidentChild(
+                          x,
+                          zEnd,
+                          xEnd,
+                          std::min(cellCount, zEnd + mergeCells))) &&
+                    forwardBlock.present &&
+                    block.height != forwardBlock.height) {
                     const int32_t lowTopY = std::min(block.height, forwardBlock.height) + 1;
                     const uint32_t riserHeight =
                         static_cast<uint32_t>(std::abs(block.height - forwardBlock.height));
@@ -7404,10 +8658,12 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
             } else {
                 tile.meshCacheFaces = std::move(tileFaces);
             }
+            ++tile.meshCacheRevision;
             tile.meshCacheContentVersion = tile.meshContentVersion;
             tile.meshCacheMergeCells = mergeCells;
             tile.meshCacheChildMask = childMask;
             tile.meshCacheBuildVersion = midMeshBuildVersion;
+            tile.meshCacheNeighborSignature = neighborSignature;
             tile.meshCacheOriginX = tile.record.originX;
             tile.meshCacheOriginZ = tile.record.originZ;
             tile.meshCacheRing = tile.record.coord.ring;
@@ -7416,6 +8672,7 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
             // VALUES already drove the per-block blockCullBounds skip above - this only RECORDS
             // them so the GPU-parity accessor reproduces the EXACT same float decision later).
             tile.meshCacheCullDistanceEnabled = buildConfig.distanceCull;
+            tile.meshCacheCullFrustumEnabled = buildConfig.frustumCull;
             tile.meshCacheCullCameraX = buildConfig.cameraX;
             tile.meshCacheCullCameraZ = buildConfig.cameraZ;
             tile.meshCacheCullMinDistance = minDistance; // the ALTITUDE-CORRECTED min (line ~6727)
@@ -7463,6 +8720,10 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
             childResident[1] = tile.lodCacheChildResident[1];
             childResident[2] = tile.lodCacheChildResident[2];
             childResident[3] = tile.lodCacheChildResident[3];
+            tile.meshDesiredBuildVersion = midMeshBuildVersion;
+            tile.meshDesiredMergeCells = mergeCells;
+            tile.meshDesiredChildMask = childMask;
+            tile.meshDesiredValid = true;
             return;
         }
         cellSize = static_cast<uint32_t>(std::max(
@@ -7539,45 +8800,51 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
         if (buildConfig.forceMergeCells > 1u) {
             mergeCells = std::clamp(buildConfig.forceMergeCells, 1u, cellCount);
         }
-        // L7 GIANT-CUBE FIX part 2 — RESIDENT-AWARE FINER-COVERAGE SUPPRESSION: the
-        // build iterates ALL resident tiles of ALL rings with one global distance cull,
-        // so a stale coarse-ring tile legally drew its giant quantized quads (and
-        // sea-level skirts / water fills) INSIDE the band a finer ring owns — until an
-        // edit invalidated it ("turns to real voxels when we edit", the user's clue).
-        // Rule (hole-free by construction): suppress a block only where the FINER ring's
-        // child tile is RESIDENT with samples — that child renders the same footprint
-        // itself. Child coord math: ringGrowthFactor=2 + tileWorldSize=cell*(side-1)
-        // means ring r tile (x,z) covers exactly children (2x+dx, 2z+dz) at ring r-1
-        // (the voxel-brick analog HasCompleteFinerVoxelCoverage uses the same 2:1 map).
+        // L7 handoff fix: the legacy predicate treated "child samples are resident" as
+        // enough proof that the child can visually own a quadrant. That makes moving
+        // clipmap arrivals erase parent geometry before the child representation has a
+        // coherent render mesh, which shows up as the propagation wave. In handoff mode,
+        // childResident means "this child quadrant is selected to draw" from the
+        // precomputed render-ready ownership mask. Legacy mode 0 keeps the old sample
+        // residency behavior for A/B.
         childResident[0] = childResident[1] = childResident[2] = childResident[3] = false;
         anyChildResident = false;
         // The 2:1 child map is only valid when rings double (the default). With a
         // non-2 growth factor, skip suppression (correct but allows overlap again)
         // rather than suppress the wrong area (which would make holes).
-        const bool finerSuppressionValid =
-            std::abs(m_config.ringGrowthFactor - 2.0f) < 0.01f;
-        if (finerSuppressionValid && tile.record.coord.ring > 0) {
-            for (int32_t dz = 0; dz <= 1; ++dz) {
-                for (int32_t dx = 0; dx <= 1; ++dx) {
-                    const SparseClipmapTileCoord childCoord{
-                        tile.record.coord.ring - 1,
-                        SaturatingAddInt32(tile.record.coord.x, tile.record.coord.x) + dx,
-                        SaturatingAddInt32(tile.record.coord.z, tile.record.coord.z) + dz
-                    };
-                    const auto childIt = m_slotByCoord.find(childCoord);
-                    if (childIt != m_slotByCoord.end() &&
-                        childIt->second < m_tiles.size()) {
-                        const TilePayload& childTile = m_tiles[childIt->second];
-                        // Defensive slot validation: only trust the coord->slot mapping
-                        // when the slot still holds THIS coord. (Audit showed eviction
-                        // erases mappings promptly, so this is hardening, not a fix —
-                        // the round-3 band bug was the altitude annulus in the min
-                        // distance, handled above.)
-                        if (childTile.record.slot != UINT32_MAX &&
-                            childTile.record.coord == childCoord &&
-                            childTile.packedSamples.size() >= sampleCount) {
-                            childResident[dz * 2 + dx] = true;
-                            anyChildResident = true;
+        if (!buildConfig.debugDisableChildSuppression &&
+            finerSuppressionValid &&
+            tile.record.coord.ring > 0) {
+            if (childHandoffGate) {
+                const auto maskIt = childHandoffMaskByParentCoord.find(tile.record.coord);
+                const uint32_t readyMask =
+                    maskIt != childHandoffMaskByParentCoord.end() ? maskIt->second : 0u;
+                for (uint32_t i = 0; i < 4u; ++i) {
+                    if ((readyMask & (1u << i)) != 0u) {
+                        childResident[i] = true;
+                        anyChildResident = true;
+                    }
+                }
+            } else {
+                for (int32_t dz = 0; dz <= 1; ++dz) {
+                    for (int32_t dx = 0; dx <= 1; ++dx) {
+                        const SparseClipmapTileCoord childCoord{
+                            tile.record.coord.ring - 1,
+                            SaturatingAddInt32(tile.record.coord.x, tile.record.coord.x) + dx,
+                            SaturatingAddInt32(tile.record.coord.z, tile.record.coord.z) + dz
+                        };
+                        const auto childIt = m_slotByCoord.find(childCoord);
+                        if (childIt != m_slotByCoord.end() &&
+                            childIt->second < m_tiles.size()) {
+                            const TilePayload& childTile = m_tiles[childIt->second];
+                            // Defensive slot validation: only trust the coord->slot mapping
+                            // when the slot still holds THIS coord.
+                            if (childTile.record.slot != UINT32_MAX &&
+                                childTile.record.coord == childCoord &&
+                                childTile.packedSamples.size() >= sampleCount) {
+                                childResident[dz * 2 + dx] = true;
+                                anyChildResident = true;
+                            }
                         }
                     }
                 }
@@ -7623,6 +8890,327 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
             tile.lodCacheChildResident[2] = childResident[2];
             tile.lodCacheChildResident[3] = childResident[3];
         }
+        tile.meshDesiredBuildVersion = midMeshBuildVersion;
+        tile.meshDesiredMergeCells = mergeCells;
+        tile.meshDesiredChildMask = childMask;
+        tile.meshDesiredValid = true;
+    };
+
+    if (buildConfig.debugNeighborStitch) {
+        neighborStitchStateByCoord.reserve(m_slotByCoord.size());
+        for (TilePayload& tile : m_tiles) {
+            if (tile.record.slot == UINT32_MAX ||
+                tile.packedSamples.size() < sampleCount ||
+                tile.record.cellSize <= 0.0f) {
+                continue;
+            }
+            NeighborStitchTileState state;
+            state.tile = &tile;
+            bool anyChildResident = false;
+            computeTileLod(
+                tile,
+                state.cellSize,
+                state.mergeCells,
+                state.childMask,
+                anyChildResident,
+                state.childResident);
+            const uint32_t tileWorldSize =
+                state.cellSize * cellCount;
+            const bool tileCulled = blockCullBounds(
+                tile.record.originX,
+                tile.record.originZ,
+                tileWorldSize,
+                tileWorldSize);
+            const bool shouldEmit =
+                !tileCulled &&
+                !childHeldByCoarserParent(tile) &&
+                (state.childMask & 0xFu) != 0xFu;
+            state.shouldEmit = shouldEmit;
+            state.tileDrawable =
+                shouldEmit &&
+                tileHasRenderReadyMidMesh(
+                    tile,
+                    tile.record.coord) &&
+                tile.meshCacheMergeCells == state.mergeCells &&
+                tile.meshCacheChildMask == state.childMask;
+            const BrickCoord brickCoord{
+                tile.record.coord.x,
+                tile.record.coord.ring,
+                tile.record.coord.z};
+            const auto gpuIdentityIt =
+                neighborStitchGpuDrawableIdentities.find(brickCoord);
+            state.gpuDrawable =
+                gpuIdentityIt !=
+                    neighborStitchGpuDrawableIdentities.end() &&
+                gpuIdentityIt->second.contentSerial ==
+                    tile.meshCacheContentVersion &&
+                gpuIdentityIt->second.cacheRevision ==
+                    tile.meshCacheRevision &&
+                gpuIdentityIt->second.buildVersion ==
+                    tile.meshCacheBuildVersion &&
+                gpuIdentityIt->second.mergeCells ==
+                    tile.meshCacheMergeCells &&
+                gpuIdentityIt->second.childMask ==
+                    tile.meshCacheChildMask;
+            if (shouldEmit &&
+                (!state.tileDrawable || !state.gpuDrawable)) {
+                ++m_lastMidMeshNeighborStitchPendingTiles;
+            }
+            neighborStitchStateByCoord.emplace(
+                tile.record.coord,
+                state);
+        }
+    }
+
+    auto computeNeighborSignature = [&](
+        const TilePayload& tile,
+        const SparseClipmapTileCoord* forceDrawableCoord) -> uint64_t {
+        if (!buildConfig.debugNeighborStitch) {
+            return 0u;
+        }
+        uint64_t signature = 1469598103934665603ull;
+        for (uint32_t axis = 0u; axis < 2u; ++axis) {
+            signature = traceMix(signature, axis + 1u);
+            const int32_t tileSpan =
+                static_cast<int32_t>(
+                    static_cast<uint64_t>(cellCount) *
+                    static_cast<uint32_t>(
+                        std::max(
+                            1,
+                            RoundToInt32Clamped(
+                                tile.record.cellSize))));
+            const int32_t plane = SaturatingAddInt32(
+                axis == 0u
+                    ? tile.record.originX
+                    : tile.record.originZ,
+                tileSpan);
+            const int32_t perpendicularStart =
+                axis == 0u
+                ? tile.record.originZ
+                : tile.record.originX;
+            const int32_t perpendicularEnd =
+                SaturatingAddInt32(
+                    perpendicularStart,
+                    tileSpan);
+            std::vector<
+                std::pair<
+                    SparseClipmapTileCoord,
+                    const NeighborStitchTileState*>>
+                touching;
+            touching.reserve(4u);
+            for (const auto& [coord, state] :
+                 neighborStitchStateByCoord) {
+                if (!state.tile ||
+                    state.tile == &tile ||
+                    state.cellSize == 0u) {
+                    continue;
+                }
+                const int32_t neighborPlane =
+                    axis == 0u
+                    ? state.tile->record.originX
+                    : state.tile->record.originZ;
+                if (neighborPlane != plane) {
+                    continue;
+                }
+                const int32_t neighborStart =
+                    axis == 0u
+                    ? state.tile->record.originZ
+                    : state.tile->record.originX;
+                const int32_t neighborEnd =
+                    SaturatingAddInt32(
+                        neighborStart,
+                        static_cast<int32_t>(
+                            static_cast<uint64_t>(cellCount) *
+                            state.cellSize));
+                if (std::min(
+                        perpendicularEnd,
+                        neighborEnd) <=
+                    std::max(
+                        perpendicularStart,
+                        neighborStart)) {
+                    continue;
+                }
+                touching.push_back({coord, &state});
+            }
+            std::sort(
+                touching.begin(),
+                touching.end(),
+                [](const auto& first, const auto& second) {
+                    if (first.first.ring != second.first.ring) {
+                        return first.first.ring < second.first.ring;
+                    }
+                    if (first.first.x != second.first.x) {
+                        return first.first.x < second.first.x;
+                    }
+                    return first.first.z < second.first.z;
+                });
+            if (touching.empty()) {
+                signature = traceMix(signature, UINT64_MAX);
+                continue;
+            }
+            for (const auto& [coord, statePointer] : touching) {
+                const NeighborStitchTileState& state =
+                    *statePointer;
+                const bool forceDrawable =
+                    forceDrawableCoord &&
+                    coord == *forceDrawableCoord;
+                const bool prospectiveDrawable =
+                    state.tileDrawable ||
+                    forceDrawable ||
+                    (buildConfig.debugNeighborStitchAtomicClosure &&
+                     state.shouldEmit);
+                signature = traceMix(
+                    signature,
+                    static_cast<uint32_t>(coord.x));
+                signature = traceMix(
+                    signature,
+                    static_cast<uint32_t>(coord.ring));
+                signature = traceMix(
+                    signature,
+                    static_cast<uint32_t>(coord.z));
+                signature = traceMix(
+                    signature,
+                    state.tile
+                        ? state.tile->meshContentVersion
+                        : UINT64_MAX);
+                signature = traceMix(signature, state.cellSize);
+                signature = traceMix(signature, state.mergeCells);
+                signature = traceMix(signature, state.childMask);
+                signature = traceMix(
+                    signature,
+                    prospectiveDrawable ? 1u : 0u);
+                signature = traceMix(
+                    signature,
+                    (buildConfig.debugNeighborStitchAtomicClosure
+                         ? prospectiveDrawable
+                         : state.gpuDrawable)
+                        ? 1u
+                        : 0u);
+            }
+        }
+        const uint32_t tileCellSize =
+            static_cast<uint32_t>(std::max(
+                1,
+                RoundToInt32Clamped(
+                    tile.record.cellSize)));
+        const int32_t tileSpan =
+            static_cast<int32_t>(
+                static_cast<uint64_t>(cellCount) *
+                tileCellSize);
+        const int32_t tileEndX =
+            SaturatingAddInt32(
+                tile.record.originX,
+                tileSpan);
+        const int32_t tileEndZ =
+            SaturatingAddInt32(
+                tile.record.originZ,
+                tileSpan);
+        std::vector<
+            std::pair<
+                SparseClipmapTileCoord,
+                const NeighborStitchTileState*>>
+            coarserOwners;
+        for (const auto& [coord, state] :
+             neighborStitchStateByCoord) {
+            if (!state.tile ||
+                state.tile == &tile ||
+                state.cellSize <= tileCellSize) {
+                continue;
+            }
+            const int32_t stateSpan =
+                static_cast<int32_t>(
+                    static_cast<uint64_t>(cellCount) *
+                    state.cellSize);
+            const int32_t stateEndX =
+                SaturatingAddInt32(
+                    state.tile->record.originX,
+                    stateSpan);
+            const int32_t stateEndZ =
+                SaturatingAddInt32(
+                    state.tile->record.originZ,
+                    stateSpan);
+            const bool overlapsX =
+                std::min(tileEndX, stateEndX) >
+                std::max(
+                    tile.record.originX,
+                    state.tile->record.originX);
+            const bool overlapsZ =
+                std::min(tileEndZ, stateEndZ) >
+                std::max(
+                    tile.record.originZ,
+                    state.tile->record.originZ);
+            const bool touchesX =
+                (tileEndX == state.tile->record.originX ||
+                 stateEndX == tile.record.originX) &&
+                overlapsZ;
+            const bool touchesZ =
+                (tileEndZ == state.tile->record.originZ ||
+                 stateEndZ == tile.record.originZ) &&
+                overlapsX;
+            if (!(overlapsX && overlapsZ) &&
+                !touchesX &&
+                !touchesZ) {
+                continue;
+            }
+            coarserOwners.push_back({coord, &state});
+        }
+        std::sort(
+            coarserOwners.begin(),
+            coarserOwners.end(),
+            [](const auto& first, const auto& second) {
+                if (first.first.ring != second.first.ring) {
+                    return first.first.ring < second.first.ring;
+                }
+                if (first.first.x != second.first.x) {
+                    return first.first.x < second.first.x;
+                }
+                return first.first.z < second.first.z;
+            });
+        signature = traceMix(
+            signature,
+            static_cast<uint64_t>(
+                coarserOwners.size()));
+        for (const auto& [coord, statePointer] :
+             coarserOwners) {
+            const NeighborStitchTileState& state =
+                *statePointer;
+            const bool forceDrawable =
+                forceDrawableCoord &&
+                coord == *forceDrawableCoord;
+            const bool prospectiveDrawable =
+                state.tileDrawable ||
+                forceDrawable ||
+                (buildConfig.debugNeighborStitchAtomicClosure &&
+                 state.shouldEmit);
+            signature = traceMix(
+                signature,
+                static_cast<uint32_t>(coord.x));
+            signature = traceMix(
+                signature,
+                static_cast<uint32_t>(coord.ring));
+            signature = traceMix(
+                signature,
+                static_cast<uint32_t>(coord.z));
+            signature = traceMix(
+                signature,
+                state.tile
+                    ? state.tile->meshContentVersion
+                    : UINT64_MAX);
+            signature = traceMix(signature, state.cellSize);
+            signature = traceMix(signature, state.mergeCells);
+            signature = traceMix(signature, state.childMask);
+            signature = traceMix(
+                signature,
+                prospectiveDrawable ? 1u : 0u);
+            signature = traceMix(
+                signature,
+                (buildConfig.debugNeighborStitchAtomicClosure
+                     ? prospectiveDrawable
+                     : state.gpuDrawable)
+                    ? 1u
+                    : 0u);
+        }
+        return signature;
     };
 
     // ===== MESH-CACHE-HIT PREDICATE (factored so the pre-pass collects exactly the same
@@ -7630,7 +9218,8 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
     auto computeMeshCacheHit = [&](
         const TilePayload& tile,
         uint32_t mergeCells,
-        uint32_t childMask) -> bool
+        uint32_t childMask,
+        uint64_t neighborSignature) -> bool
     {
         return
             tile.meshCacheValid &&
@@ -7638,9 +9227,171 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
             tile.meshCacheMergeCells == mergeCells &&
             tile.meshCacheChildMask == childMask &&
             tile.meshCacheBuildVersion == midMeshBuildVersion &&
+            tile.meshCacheNeighborSignature == neighborSignature &&
             tile.meshCacheOriginX == tile.record.originX &&
             tile.meshCacheOriginZ == tile.record.originZ &&
             tile.meshCacheRing == tile.record.coord.ring;
+    };
+    std::function<bool(
+        const TilePayload&,
+        std::unordered_set<
+            SparseClipmapTileCoord,
+            SparseClipmapTileCoordHash>&)>
+        neighborClosureOwnersReadyRecursive;
+    neighborClosureOwnersReadyRecursive =
+        [&](const TilePayload& tile,
+            std::unordered_set<
+                SparseClipmapTileCoord,
+                SparseClipmapTileCoordHash>& visited) {
+        if (!buildConfig.debugNeighborStitchAtomicClosure) {
+            return true;
+        }
+        if (!visited.insert(tile.record.coord).second) {
+            return true;
+        }
+        for (uint32_t axis = 0u; axis < 2u; ++axis) {
+            const int32_t tileSpan =
+                static_cast<int32_t>(
+                    static_cast<uint64_t>(cellCount) *
+                    static_cast<uint32_t>(
+                        std::max(
+                            1,
+                            RoundToInt32Clamped(
+                                tile.record.cellSize))));
+            const int32_t plane =
+                axis == 0u
+                ? tile.record.originX
+                : tile.record.originZ;
+            const int32_t perpendicularStart =
+                axis == 0u
+                ? tile.record.originZ
+                : tile.record.originX;
+            const int32_t perpendicularEnd =
+                SaturatingAddInt32(
+                    perpendicularStart,
+                    tileSpan);
+            for (const auto& [ownerCoord, ownerState] :
+                 neighborStitchStateByCoord) {
+                if (!ownerState.tile ||
+                    ownerState.tile == &tile ||
+                    !ownerState.shouldEmit ||
+                    ownerState.cellSize == 0u) {
+                    continue;
+                }
+                const int32_t ownerAxisStart =
+                    axis == 0u
+                    ? ownerState.tile->record.originX
+                    : ownerState.tile->record.originZ;
+                const int32_t ownerAxisEnd =
+                    SaturatingAddInt32(
+                        ownerAxisStart,
+                        static_cast<int32_t>(
+                            static_cast<uint64_t>(cellCount) *
+                            ownerState.cellSize));
+                if (ownerAxisEnd != plane) {
+                    continue;
+                }
+                const int32_t ownerPerpendicularStart =
+                    axis == 0u
+                    ? ownerState.tile->record.originZ
+                    : ownerState.tile->record.originX;
+                const int32_t ownerPerpendicularEnd =
+                    SaturatingAddInt32(
+                        ownerPerpendicularStart,
+                        static_cast<int32_t>(
+                            static_cast<uint64_t>(cellCount) *
+                            ownerState.cellSize));
+                if (std::min(
+                        perpendicularEnd,
+                        ownerPerpendicularEnd) <=
+                    std::max(
+                        perpendicularStart,
+                        ownerPerpendicularStart)) {
+                    continue;
+                }
+                const uint64_t expectedSignature =
+                    computeNeighborSignature(
+                        *ownerState.tile,
+                        nullptr);
+                if (!computeMeshCacheHit(
+                        *ownerState.tile,
+                        ownerState.mergeCells,
+                        ownerState.childMask,
+                        expectedSignature)) {
+                    return false;
+                }
+                if (!neighborClosureOwnersReadyRecursive(
+                        *ownerState.tile,
+                        visited)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+    auto neighborClosureOwnersReady = [&](const TilePayload& tile) {
+        std::unordered_set<
+            SparseClipmapTileCoord,
+            SparseClipmapTileCoordHash> visited;
+        visited.reserve(16u);
+        return neighborClosureOwnersReadyRecursive(tile, visited);
+    };
+    auto childParentPublicationReady = [&](const TilePayload& child) {
+        if (!childHandoffGate ||
+            !finerSuppressionValid ||
+            child.record.coord.ring < 0 ||
+            static_cast<uint32_t>(child.record.coord.ring + 1) >=
+                std::max<uint32_t>(1u, m_config.ringCount)) {
+            return true;
+        }
+        const SparseClipmapTileCoord parentCoord{
+            child.record.coord.ring + 1,
+            FloorDiv2Int32(child.record.coord.x),
+            FloorDiv2Int32(child.record.coord.z)
+        };
+        if (childHandoffParentOwners.find(parentCoord) ==
+            childHandoffParentOwners.end()) {
+            return true;
+        }
+        const int32_t baseX =
+            SaturatingAddInt32(parentCoord.x, parentCoord.x);
+        const int32_t baseZ =
+            SaturatingAddInt32(parentCoord.z, parentCoord.z);
+        const int32_t childDx = child.record.coord.x - baseX;
+        const int32_t childDz = child.record.coord.z - baseZ;
+        if (childDx < 0 || childDx > 1 ||
+            childDz < 0 || childDz > 1) {
+            return false;
+        }
+        const uint32_t childBit =
+            1u << static_cast<uint32_t>(childDz * 2 + childDx);
+        const auto maskIt =
+            childHandoffMaskByParentCoord.find(parentCoord);
+        const uint32_t yieldedMask =
+            maskIt != childHandoffMaskByParentCoord.end()
+            ? maskIt->second
+            : 0u;
+        if ((yieldedMask & childBit) == 0u) {
+            return false;
+        }
+        const auto parentStateIt =
+            neighborStitchStateByCoord.find(parentCoord);
+        if (parentStateIt == neighborStitchStateByCoord.end() ||
+            !parentStateIt->second.tile ||
+            !parentStateIt->second.shouldEmit) {
+            return false;
+        }
+        const NeighborStitchTileState& parentState =
+            parentStateIt->second;
+        const uint64_t expectedSignature =
+            computeNeighborSignature(*parentState.tile, nullptr);
+        return
+            computeMeshCacheHit(
+                *parentState.tile,
+                parentState.mergeCells,
+                parentState.childMask,
+                expectedSignature) &&
+            neighborClosureOwnersReady(*parentState.tile);
     };
 
     // ===== REGION-ELIGIBILITY PREDICATES (HYBRID) =====
@@ -7649,7 +9400,11 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
     // fully re-extracted. The parallel pre-pass uses these to SKIP such tiles (leaving them for the
     // cheap region path) while still pre-extracting the genuinely-new/recentered/LOD-changed misses.
     // Frustum-on tiles are excluded (orientation cull not recoverable from the cache's frozen params).
-    auto computeRegionKeysOk = [&](const TilePayload& tile, uint32_t mergeCells, uint32_t childMask) -> bool {
+    auto computeRegionKeysOk = [&](
+        const TilePayload& tile,
+        uint32_t mergeCells,
+        uint32_t childMask,
+        uint64_t neighborSignature) -> bool {
         return
             tile.meshCacheValid &&
             !buildConfig.frustumCull &&
@@ -7658,7 +9413,8 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
             tile.meshCacheRing == tile.record.coord.ring &&
             tile.meshCacheMergeCells == mergeCells &&
             tile.meshCacheChildMask == childMask &&
-            tile.meshCacheBuildVersion == midMeshBuildVersion;
+            tile.meshCacheBuildVersion == midMeshBuildVersion &&
+            tile.meshCacheNeighborSignature == neighborSignature;
     };
     // Compute the dirty-region splice rect [rx0,rx1)x[rz0,rz1) (cell units, +halo) for a tile from
     // the edit boxes. Shared by the pre-pass (to skip tiles it will splice) and the main loop (to
@@ -7717,8 +9473,11 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
             uint32_t cellSize;
             uint32_t mergeCells;
             uint32_t childMask;
+            uint64_t neighborSignature;
             bool anyChildResident;
             bool childResident[4];
+            uint32_t traceBin;
+            uint32_t traceCause;
         };
         std::vector<PreExtractTile> preExtract;
         preExtract.reserve(m_tiles.size());
@@ -7746,6 +9505,8 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
                 lodScanMsAccum += ElapsedMs(lodT0, std::chrono::steady_clock::now());
                 ++lodScanCalls;
             }
+            const uint64_t neighborSignature =
+                computeNeighborSignature(tile, nullptr);
             // Same cull as the main loop: a culled tile is never emitted/extracted there, so
             // it must NOT be pre-extracted here (would mark it dirty with no emission -> a
             // dangling dirty coord). tileWorldSize = cellSize * cellCount (matches the loop).
@@ -7757,7 +9518,11 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
                     tileWorldSize)) {
                 continue;
             }
-            if (computeMeshCacheHit(tile, mergeCells, childMask)) {
+            if (computeMeshCacheHit(
+                    tile,
+                    mergeCells,
+                    childMask,
+                    neighborSignature)) {
                 continue;  // already cached -> the loop reuses it; nothing to pre-extract
             }
             // HYBRID: leave a tile for the main loop's cheap dirty-region splice ONLY if it will
@@ -7766,7 +9531,11 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
             // the PARALLEL full pre-pass here (skipping it would drop it to a serial full extract in
             // the main loop and inflate edit-frame cost -- the regression seen earlier).
             if (buildConfig.dirtyRegionExtract && !editXzBoxes.empty() &&
-                computeRegionKeysOk(tile, mergeCells, childMask)) {
+                computeRegionKeysOk(
+                    tile,
+                    mergeCells,
+                    childMask,
+                    neighborSignature)) {
                 uint32_t prx0, prx1, prz0, prz1;
                 if (computeRegionSpliceRect(tile, cellSize, mergeCells, prx0, prx1, prz0, prz1) == 2) {
                     continue;
@@ -7792,16 +9561,75 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
                     ++asyncPreExtractCount;
                 }
             }
+            const uint32_t entryTraceBin = traceDistanceBinForTile(tile, cellSize);
+            uint32_t entryTraceCause = kMidMeshTraceCauseNone;
+            if (traceWave) {
+                MidMeshWaveTraceBin& bin = traceBins[entryTraceBin];
+                const bool preCacheSameLocation =
+                    tile.meshCacheValid &&
+                    tile.meshCacheOriginX == tile.record.originX &&
+                    tile.meshCacheOriginZ == tile.record.originZ &&
+                    tile.meshCacheRing == tile.record.coord.ring;
+                if (!tile.meshCacheValid) {
+                    ++bin.missNew;
+                    entryTraceCause = kMidMeshTraceCauseNew;
+                } else if (!preCacheSameLocation) {
+                    ++bin.missRecenter;
+                    entryTraceCause = kMidMeshTraceCauseRecenter;
+                } else if (tile.meshCacheContentVersion != tile.meshContentVersion) {
+                    ++bin.missContent;
+                    entryTraceCause = kMidMeshTraceCauseContent;
+                } else if (tile.meshCacheMergeCells != mergeCells) {
+                    ++bin.missLod;
+                    entryTraceCause = kMidMeshTraceCauseLod;
+                } else if (tile.meshCacheChildMask != childMask) {
+                    ++bin.missChild;
+                    entryTraceCause = kMidMeshTraceCauseChild;
+                } else {
+                    ++bin.missBuildVer;
+                    entryTraceCause = kMidMeshTraceCauseBuildVer;
+                }
+            } else if (traceDraw) {
+                const bool preCacheSameLocation =
+                    tile.meshCacheValid &&
+                    tile.meshCacheOriginX == tile.record.originX &&
+                    tile.meshCacheOriginZ == tile.record.originZ &&
+                    tile.meshCacheRing == tile.record.coord.ring;
+                if (!tile.meshCacheValid) {
+                    entryTraceCause = kMidMeshTraceCauseNew;
+                } else if (!preCacheSameLocation) {
+                    entryTraceCause = kMidMeshTraceCauseRecenter;
+                } else if (tile.meshCacheContentVersion != tile.meshContentVersion) {
+                    entryTraceCause = kMidMeshTraceCauseContent;
+                } else if (tile.meshCacheMergeCells != mergeCells) {
+                    entryTraceCause = kMidMeshTraceCauseLod;
+                } else if (tile.meshCacheChildMask != childMask) {
+                    entryTraceCause = kMidMeshTraceCauseChild;
+                } else {
+                    entryTraceCause = kMidMeshTraceCauseBuildVer;
+                }
+            }
             PreExtractTile entry;
             entry.slot = tileSlot;
             entry.cellSize = cellSize;
             entry.mergeCells = mergeCells;
             entry.childMask = childMask;
+            entry.neighborSignature = neighborSignature;
             entry.anyChildResident = anyChildResident;
             entry.childResident[0] = childResident[0];
             entry.childResident[1] = childResident[1];
             entry.childResident[2] = childResident[2];
             entry.childResident[3] = childResident[3];
+            entry.traceBin = entryTraceBin;
+            entry.traceCause = entryTraceCause;
+            if (traceWave) {
+                ++traceBins[entry.traceBin].preExtract;
+            }
+            if (traceDraw) {
+                const BrickCoord coord{
+                    tile.record.coord.x, tile.record.coord.ring, tile.record.coord.z};
+                traceDirtyCauseByCoord[coord] = entryTraceCause;
+            }
             preExtract.push_back(entry);
         }
         if (!preExtract.empty()) {
@@ -7821,7 +9649,7 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
                 for (const PreExtractTile& e : preExtract) {
                     TilePayload& tile = m_tiles[e.slot];
                     extractTileMesh(tile, e.mergeCells, e.childMask, e.anyChildResident,
-                                    e.childResident, e.cellSize);
+                                    e.childResident, e.cellSize, e.neighborSignature);
                 }
             } else if (buildConfig.workStealExtract) {
                 // WORK-STEALING: per-tile extraction cost varies ~50x (fine near tile ~3.3ms vs
@@ -7842,7 +9670,7 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
                             const PreExtractTile& e = preExtract[index];
                             TilePayload& tile = m_tiles[e.slot];
                             extractTileMesh(tile, e.mergeCells, e.childMask, e.anyChildResident,
-                                            e.childResident, e.cellSize);
+                                            e.childResident, e.cellSize, e.neighborSignature);
                         }
                     });
                 }
@@ -7864,7 +9692,7 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
                             const PreExtractTile& e = preExtract[index];
                             TilePayload& tile = m_tiles[e.slot];
                             extractTileMesh(tile, e.mergeCells, e.childMask, e.anyChildResident,
-                                            e.childResident, e.cellSize);
+                                            e.childResident, e.cellSize, e.neighborSignature);
                         }
                     });
                 }
@@ -7895,7 +9723,9 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
                 }
                 const BrickCoord coord{
                     tile.record.coord.x, tile.record.coord.ring, tile.record.coord.z};
-                m_midMeshDirtyCoords.insert(coord);
+                if (!suppressDirtyRedrawForTile(tile, e.cellSize)) {
+                    m_midMeshDirtyCoords.insert(coord);
+                }
                 m_midMeshTileDeferredSince.erase(coord);
             }
         }
@@ -7923,12 +9753,28 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
             lodScanMsAccum += ElapsedMs(lodT0, std::chrono::steady_clock::now());
             ++lodScanCalls;
         }
+        const uint64_t neighborSignature =
+            computeNeighborSignature(tile, nullptr);
         const uint32_t tileWorldSize = cellSize * cellCount;
+        const uint32_t traceBin = traceDistanceBinForTile(tile, cellSize);
+        if (traceWave) {
+            MidMeshWaveTraceBin& bin = traceBins[traceBin];
+            ++bin.resident;
+            if (mergeCells > 1u) {
+                ++bin.lodMerged;
+            }
+            if (anyChildResident || childMask != 0u) {
+                ++bin.childSuppressed;
+            }
+        }
         if (blockCullBounds(
                 tile.record.originX,
                 tile.record.originZ,
                 tileWorldSize,
                 tileWorldSize)) {
+            if (traceWave) {
+                ++traceBins[traceBin].culled;
+            }
             continue;
         }
 
@@ -7946,7 +9792,11 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
         // childMask + the cache-hit predicate now come from computeTileLod/computeMeshCacheHit
         // (the SAME lambdas the parallel pre-pass uses), so the pre-pass and this loop agree on
         // every tile's miss/hit status by construction.
-        const bool meshCacheHit = computeMeshCacheHit(tile, mergeCells, childMask);
+        const bool meshCacheHit = computeMeshCacheHit(
+            tile,
+            mergeCells,
+            childMask,
+            neighborSignature);
         // A tile whose cached faces are for the SAME world location (origin/ring) but a
         // stale content/LOD key can safely reuse those faces for one more frame — the
         // mesh is just briefly behind. A re-centered/new tile cannot (its cache is for a
@@ -7963,20 +9813,33 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
             (maxRebuildTiles != 0u && rebuiltThisBuild >= maxRebuildTiles) ||
             (buildConfig.maxRebuildMs > 0.0f &&
              extractMsAccum >= static_cast<double>(buildConfig.maxRebuildMs));
+        uint32_t traceMissCause = kMidMeshTraceCauseNone;
         if (!meshCacheHit) {
             // Categorize the miss by FIRST-priority cause (so we know what drives churn).
             if (!tile.meshCacheValid) {
                 ++missNew;
+                if (traceWave) { ++traceBins[traceBin].missNew; }
+                traceMissCause = kMidMeshTraceCauseNew;
             } else if (!cacheSameLocation) {
                 ++missRecenter;
+                if (traceWave) { ++traceBins[traceBin].missRecenter; }
+                traceMissCause = kMidMeshTraceCauseRecenter;
             } else if (tile.meshCacheContentVersion != tile.meshContentVersion) {
                 ++missContent;
+                if (traceWave) { ++traceBins[traceBin].missContent; }
+                traceMissCause = kMidMeshTraceCauseContent;
             } else if (tile.meshCacheMergeCells != mergeCells) {
                 ++missLod;
+                if (traceWave) { ++traceBins[traceBin].missLod; }
+                traceMissCause = kMidMeshTraceCauseLod;
             } else if (tile.meshCacheChildMask != childMask) {
                 ++missChild;
+                if (traceWave) { ++traceBins[traceBin].missChild; }
+                traceMissCause = kMidMeshTraceCauseChild;
             } else {
                 ++missBuildVer;
+                if (traceWave) { ++traceBins[traceBin].missBuildVer; }
+                traceMissCause = kMidMeshTraceCauseBuildVer;
             }
         }
         if (meshCacheHit) {
@@ -7996,6 +9859,9 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
             // it is at most one edit/LOD step behind for a few frames. Re-fired via
             // LastMidMeshDeferredTiles until caught up.
             ++m_lastMidMeshDeferredTiles;
+            if (traceWave) {
+                ++traceBins[traceBin].deferred;
+            }
             // Track how long this tile has been drawing stale faces (stale age / edit lag).
             {
                 const BrickCoord deferCoord{
@@ -8009,6 +9875,9 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
             // have a drawable version are budget-deferred (the branch above).
         ++rebuiltThisBuild;
         tileReEmitted = true;
+        if (traceWave) {
+            ++traceBins[traceBin].reExtract;
+        }
         // This tile is re-extracting now: it is no longer pending/stale.
         {
             const BrickCoord reExtractCoord{
@@ -8034,7 +9903,11 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
         // its own frozen cull -- which is exactly the face set production reuses for a cache HIT.
         // Frustum cull (camera ORIENTATION) is not recoverable from stored params, so the region
         // path requires it off (it is default-off); frustum-on tiles fall back to full extraction.
-        const bool drrKeysOk = computeRegionKeysOk(tile, mergeCells, childMask);
+        const bool drrKeysOk = computeRegionKeysOk(
+            tile,
+            mergeCells,
+            childMask,
+            neighborSignature);
         if (buildConfig.dirtyRegionExtract && !drrKeysOk) {
             // frustum-on tiles can't use the region path (orientation cull not recoverable from
             // stored params); count them separately from true key changes (new/recenter/lod).
@@ -8082,7 +9955,14 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
                     effCullMaxDistance = tile.meshCacheCullMaxDistance;
                     effCullPadding = tile.meshCacheCullPadding;
                     const auto drrRegionT0 = std::chrono::steady_clock::now();
-                    faceBudgetOk = extractTileMesh(tile, mergeCells, childMask, anyChildResident, childResident, cellSize);
+                    faceBudgetOk = extractTileMesh(
+                        tile,
+                        mergeCells,
+                        childMask,
+                        anyChildResident,
+                        childResident,
+                        cellSize,
+                        neighborSignature);
                     drrRegionTimeMs += std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - drrRegionT0).count();
                     emRegionOut = nullptr;
@@ -8120,7 +10000,14 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
                             emRegionX0 = 0; emRegionX1 = cellCount; emRegionZ0 = 0; emRegionZ1 = cellCount;
                             emRegionOut = &fullRef;
                             const auto drrFullRefT0 = std::chrono::steady_clock::now();
-                            extractTileMesh(tile, mergeCells, childMask, anyChildResident, childResident, cellSize);
+                            extractTileMesh(
+                                tile,
+                                mergeCells,
+                                childMask,
+                                anyChildResident,
+                                childResident,
+                                cellSize,
+                                neighborSignature);
                             drrFullRefTimeMs += std::chrono::duration<double, std::milli>(
                                 std::chrono::steady_clock::now() - drrFullRefT0).count();
                             emRegionOut = nullptr;
@@ -8166,9 +10053,13 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
                                     const bool loBX = (cellX <= 0), hiBX = (cellX >= static_cast<int32_t>(cellCount) - 1);
                                     const bool loBZ = (cellZ <= 0), hiBZ = (cellZ >= static_cast<int32_t>(cellCount) - 1);
                                     // Does full-extract SKIP this cell as edit-footprint? (cellWorldX/Z = tileO + idx*cs)
+                                    // Diagnostic uses the permissive (XZ-only) band.
                                     const int32_t cwx0 = tileOX + cellX * cellSize, cwx1 = tileOX + (cellX + 1) * cellSize;
                                     const int32_t cwz0 = tileOZ + cellZ * cellSize, cwz1 = tileOZ + (cellZ + 1) * cellSize;
-                                    const bool inFoot = cellInEditFootprint(cwx0, cwz0, cwx1, cwz1);
+                                    const bool inFoot = cellInEditFootprint(
+                                        cwx0, cwz0, cwx1, cwz1,
+                                        std::numeric_limits<int32_t>::min() / 2,
+                                        std::numeric_limits<int32_t>::max() / 2);
                                     spdlog::error(
                                         "  {} dir={} w({},{},{}) wh={}x{} vox={} cell=({},{}) inRect={} inFoot={} "
                                         "edge[loX={} hiX={} loZ={} hiZ={}] corner={}",
@@ -8191,10 +10082,13 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
                             &tile.meshCacheMinX, &tile.meshCacheMinY, &tile.meshCacheMinZ,
                             &tile.meshCacheMaxX, &tile.meshCacheMaxY, &tile.meshCacheMaxZ);
                         tile.meshCacheFaces = std::move(merged);
+                        ++tile.meshCacheRevision;
                         tile.meshCacheContentVersion = tile.meshContentVersion;
                         tile.meshCacheMergeCells = mergeCells;
                         tile.meshCacheChildMask = childMask;
                         tile.meshCacheBuildVersion = midMeshBuildVersion;
+                        tile.meshCacheNeighborSignature =
+                            neighborSignature;
                         tile.meshCacheOriginX = tile.record.originX;
                         tile.meshCacheOriginZ = tile.record.originZ;
                         tile.meshCacheRing = tile.record.coord.ring;
@@ -8205,6 +10099,8 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
                         // cull mask from the actually-emitted faces. Re-assert the frozen values
                         // explicitly for clarity (they equal the pre-existing cached params).
                         tile.meshCacheCullDistanceEnabled = effCullDistanceEnabled;
+                        tile.meshCacheCullFrustumEnabled =
+                            buildConfig.frustumCull;
                         tile.meshCacheCullCameraX = effCullCameraX;
                         tile.meshCacheCullCameraZ = effCullCameraZ;
                         tile.meshCacheCullMinDistance = effCullMinDistance;
@@ -8226,7 +10122,13 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
         }
         if (!didRegionExtract) {
             faceBudgetOk = extractTileMesh(
-                tile, mergeCells, childMask, anyChildResident, childResident, cellSize);
+                tile,
+                mergeCells,
+                childMask,
+                anyChildResident,
+                childResident,
+                cellSize,
+                neighborSignature);
         }
         const double drrThisMs =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - extractStart).count();
@@ -8238,6 +10140,35 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
 
         if (!faceBudgetOk) {
             return false;
+        }
+        if (childHeldByCoarserParent(tile) ||
+            !childParentPublicationReady(tile)) {
+            // Build/cache this child above, but do not publish it until the parent has a
+            // matching ready-handoff mask. The deferred count re-fires the builder so the
+            // next frame can atomically dirty-upload the parent yield + child draw.
+            const BrickCoord heldCoord{
+                tile.record.coord.x,
+                tile.record.coord.ring,
+                tile.record.coord.z
+            };
+            if (buildConfig.debugPublicationContract) {
+                m_lastMidMeshHeldChildCoords.push_back(heldCoord);
+            }
+            const bool hadPendingDirty =
+                m_midMeshDirtyCoords.erase(heldCoord) > 0u;
+            const bool childReadyNow =
+                tileHasRenderReadyMidMesh(tile, tile.record.coord);
+            const bool childHasPendingCpuMesh =
+                tileReEmitted ||
+                hadPendingDirty;
+            if (childReadyNow && childHasPendingCpuMesh &&
+                m_midMeshHeldChildCatchupCoords.insert(heldCoord).second) {
+                ++m_lastMidMeshDeferredTiles;
+                if (traceWave) {
+                    ++traceBins[traceBin].deferred;
+                }
+            }
+            continue;
         }
         // emittedFaces references the tile's PERSISTENT cached faces (valid in every
         // non-continue branch above: cache-hit/deferred leave it as-is, re-emit moved the
@@ -8252,8 +10183,61 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
             tile.record.coord.ring,
             tile.record.coord.z
         };
+        m_midMeshHeldChildCatchupCoords.erase(coord);
+        const bool knownToGpu =
+            m_midMeshEmittedCoords.find(coord) != m_midMeshEmittedCoords.end();
+        const bool dirtyUploadCandidate =
+            buildConfig.emitDirtyPayload && (tileReEmitted || !knownToGpu);
+        const bool dirtyAlreadyPending =
+            buildConfig.emitDirtyPayload &&
+            m_midMeshDirtyCoords.find(coord) != m_midMeshDirtyCoords.end();
+        const bool neighborClosureHeld =
+            buildConfig.emitDirtyPayload &&
+            buildConfig.debugNeighborStitchAtomicClosure &&
+            (dirtyUploadCandidate || dirtyAlreadyPending) &&
+            !neighborClosureOwnersReady(tile);
+        if (neighborClosureHeld) {
+            ++m_lastMidMeshDeferredTiles;
+            if (traceWave) {
+                ++traceBins[traceBin].deferred;
+            }
+            if (!knownToGpu) {
+                m_midMeshDirtyCoords.erase(coord);
+                continue;
+            }
+            neighborClosureSuppressedDirtyCoords.insert(coord);
+        }
+        const bool tileVisibleForMidPublish =
+            buildConfig.suppressVisibleDirtyUpload &&
+            (dirtyUploadCandidate || dirtyAlreadyPending) &&
+            tileVisibleInCameraView(tile, cellSize);
+        const bool visibleNewUploadSuppressed =
+            buildConfig.suppressVisibleNewUpload &&
+            buildConfig.emitDirtyPayload &&
+            !m_midMeshEmittedCoords.empty() &&
+            !knownToGpu &&
+            dirtyUploadCandidate &&
+            tileVisibleForMidPublish;
+        if (visibleNewUploadSuppressed) {
+            ++visibleSuppressedNewUploads;
+            if (buildConfig.debugPublicationContract) {
+                m_lastMidMeshVisibleSuppressedNewCoords.push_back(coord);
+            }
+            if (traceWave) {
+                ++traceBins[traceBin].deferred;
+            }
+            continue;
+        }
+        if (traceWave) {
+            traceCurrentBins[coord] = traceBin;
+        }
         const uint32_t firstFace = static_cast<uint32_t>(outSnapshot.faces.size());
         const uint32_t faceCount = static_cast<uint32_t>(emittedFaces.size());
+        if (traceWave) {
+            MidMeshWaveTraceBin& bin = traceBins[traceBin];
+            ++bin.emitted;
+            bin.faces += faceCount;
+        }
         if (!skipFullAssembly) {
             // Full path: concatenate every tile's faces for StageSnapshot. Skipped on
             // primed dirty builds (drawBatch.faces points at the persistent cache instead).
@@ -8265,12 +10249,50 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
         // Reuse the mask + AABB cached when these faces were last extracted (above, or a
         // prior build). emittedFaces is unchanged since then, so they are still exact.
         const uint32_t directionMask = tile.meshCacheDirectionMask;
+        if (traceDraw) {
+            MidMeshDrawTraceEntry entry;
+            entry.coord = coord;
+            entry.bin = traceBin;
+            entry.signature = drawTraceSignature(tile, faceCount, directionMask);
+            entry.faceCount = faceCount;
+            entry.mergeCells = tile.meshCacheMergeCells;
+            entry.childMask = tile.meshCacheChildMask;
+            entry.directionMask = directionMask;
+            traceDrawEntries.push_back(entry);
+        }
+
+        const bool visibleDirtyUploadSuppressed =
+            knownToGpu &&
+            tileVisibleForMidPublish;
+        if (visibleDirtyUploadSuppressed) {
+            ++visibleSuppressedDirtyUploads;
+            visibleSuppressedDirtyCoords.insert(coord);
+            if (buildConfig.debugPublicationContract) {
+                m_lastMidMeshVisibleSuppressedDirtyCoords.push_back(coord);
+            }
+        }
+        const bool dirtyUploadSuppressed =
+            dirtyUploadCandidate && suppressDirtyRedrawForTile(tile, cellSize);
+        const bool dirtyUploadsThisBuild =
+            dirtyUploadCandidate &&
+            !dirtyUploadSuppressed &&
+            !visibleDirtyUploadSuppressed &&
+            !neighborClosureHeld;
+        const bool debugMarkWavePixel =
+            buildConfig.debugWavePixelMode != 0u &&
+            dirtyUploadsThisBuild &&
+            (buildConfig.debugWavePixelMode >= 2u || (!tileReEmitted && !knownToGpu));
+        uint32_t recordFlags =
+            SparseSurfacePackRecordFlags(kSparseSurfaceRangeValid, directionMask);
+        if (debugMarkWavePixel) {
+            recordFlags |= kSparseSurfaceDebugWavePixel;
+        }
 
         SparseSurfaceBrickRange range;
         range.coord = coord;
         range.firstFace = firstFace;
         range.faceCount = faceCount;
-        range.flags = SparseSurfacePackRecordFlags(kSparseSurfaceRangeValid, directionMask);
+        range.flags = recordFlags;
         outSnapshot.brickFaceCounts.push_back({coord, faceCount});
 
         SparseSurfaceRecord record;
@@ -8278,7 +10300,7 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
         record.firstFace = firstFace;
         record.faceCount = faceCount;
         record.flags = range.flags;
-        record.generation = m_heightDirtySerial;
+        record.generation = debugMarkWavePixel ? m_lastStatsFrame : m_heightDirtySerial;
         record.minX = tile.meshCacheMinX;
         record.minY = tile.meshCacheMinY;
         record.minZ = tile.meshCacheMinZ;
@@ -8307,8 +10329,14 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
             // Dirty if the tile re-extracted (faces changed) or is new to the GPU (not in
             // the previous build's emitted set). Accumulates until a successful upload
             // calls AckMidMeshDirtyUpload(); retry-safe across throttled/failed frames.
-            if (tileReEmitted || m_midMeshEmittedCoords.find(coord) == m_midMeshEmittedCoords.end()) {
-                m_midMeshDirtyCoords.insert(coord);
+            if (dirtyUploadCandidate) {
+                if (!dirtyUploadSuppressed) {
+                    m_midMeshDirtyCoords.insert(coord);
+                    if (traceDraw) {
+                        traceDirtyCauseByCoord[coord] =
+                            tileReEmitted ? traceMissCause : kMidMeshTraceCauseGpuNew;
+                    }
+                }
             }
         }
         ++emittedTiles;
@@ -8360,16 +10388,139 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
         for (const BrickCoord& prev : m_midMeshEmittedCoords) {
             if (emittedThisBuild.find(prev) == emittedThisBuild.end()) {
                 outSnapshot.removedBricks.push_back({prev, m_heightDirtySerial});
+                if (traceWave) {
+                    const auto binIt = m_midMeshTraceEmittedBinByCoord.find(prev);
+                    const uint32_t bin =
+                        binIt != m_midMeshTraceEmittedBinByCoord.end()
+                            ? std::min(binIt->second, traceMaxBins - 1u)
+                            : traceMaxBins - 1u;
+                    ++traceBins[bin].removed;
+                }
             }
         }
         outSnapshot.dirtyBricks.clear();
         outSnapshot.dirtyBricks.reserve(m_midMeshDirtyCoords.size());
         for (const BrickCoord& dirty : m_midMeshDirtyCoords) {
             if (emittedThisBuild.find(dirty) != emittedThisBuild.end()) {
+                if (visibleSuppressedDirtyCoords.find(dirty) != visibleSuppressedDirtyCoords.end()) {
+                    continue;
+                }
+                if (neighborClosureSuppressedDirtyCoords.find(dirty) !=
+                    neighborClosureSuppressedDirtyCoords.end()) {
+                    continue;
+                }
                 outSnapshot.dirtyBricks.push_back({dirty, m_heightDirtySerial});
+                if (traceWave) {
+                    const auto binIt = traceCurrentBins.find(dirty);
+                    const uint32_t bin =
+                        binIt != traceCurrentBins.end()
+                            ? std::min(binIt->second, traceMaxBins - 1u)
+                            : traceMaxBins - 1u;
+                    ++traceBins[bin].dirty;
+                }
             }
         }
+        if (traceDraw) {
+            std::unordered_set<BrickCoord, BrickCoordHash> dirtyThisBuild;
+            dirtyThisBuild.reserve(outSnapshot.dirtyBricks.size());
+            for (const SparseSurfaceDirtyBrick& dirty : outSnapshot.dirtyBricks) {
+                dirtyThisBuild.insert(dirty.coord);
+            }
+
+            uint32_t rows = 0;
+            uint32_t dropped = 0;
+            uint32_t changed = 0;
+            uint32_t newRows = 0;
+            uint32_t signatureRows = 0;
+            uint32_t dirtyOnlyRows = 0;
+            uint32_t removedRows = 0;
+
+            auto logDrawRow = [&](const char* change, const BrickCoord& coord, uint32_t bin,
+                                  uint32_t cause, uint32_t faceCount, uint32_t oldFaceCount,
+                                  uint32_t mergeCells, uint32_t childMask,
+                                  uint64_t signature, uint64_t oldSignature) {
+                ++changed;
+                if (rows < traceDrawMaxRows) {
+                    spdlog::info(
+                        "MIDMESH_DRAW_CHANGE frame={} change={} cause={} coord=({}, {}, {}) bin={} "
+                        "faces={}->{} merge={} childMask={} sig={:016x}->{:016x}",
+                        m_lastStatsFrame, change, traceCauseName(cause),
+                        coord.x, coord.y, coord.z, bin,
+                        oldFaceCount, faceCount, mergeCells, childMask,
+                        oldSignature, signature);
+                    ++rows;
+                } else {
+                    ++dropped;
+                }
+            };
+
+            for (const BrickCoord& prev : m_midMeshEmittedCoords) {
+                if (emittedThisBuild.find(prev) != emittedThisBuild.end()) {
+                    continue;
+                }
+                const auto oldIt = m_midMeshDrawTraceByCoord.find(prev);
+                const uint32_t oldFaceCount =
+                    oldIt != m_midMeshDrawTraceByCoord.end() ? oldIt->second.faceCount : 0u;
+                const uint64_t oldSig =
+                    oldIt != m_midMeshDrawTraceByCoord.end() ? oldIt->second.signature : 0u;
+                logDrawRow(
+                    "removed", prev, traceMaxBins - 1u, kMidMeshTraceCauseNone,
+                    0u, oldFaceCount, 0u, 0u, 0u, oldSig);
+                ++removedRows;
+                m_midMeshDrawTraceByCoord.erase(prev);
+            }
+
+            for (const MidMeshDrawTraceEntry& entry : traceDrawEntries) {
+                const bool isDirty =
+                    dirtyThisBuild.find(entry.coord) != dirtyThisBuild.end();
+                const auto oldIt = m_midMeshDrawTraceByCoord.find(entry.coord);
+                const bool isNew = oldIt == m_midMeshDrawTraceByCoord.end();
+                const bool signatureChanged =
+                    !isNew && oldIt->second.signature != entry.signature;
+                if (!isNew && !signatureChanged && !isDirty) {
+                    continue;
+                }
+
+                const auto causeIt = traceDirtyCauseByCoord.find(entry.coord);
+                const uint32_t cause =
+                    causeIt != traceDirtyCauseByCoord.end()
+                        ? causeIt->second
+                        : (isDirty ? kMidMeshTraceCausePending : kMidMeshTraceCauseNone);
+                const uint32_t oldFaceCount =
+                    oldIt != m_midMeshDrawTraceByCoord.end() ? oldIt->second.faceCount : 0u;
+                const uint64_t oldSig =
+                    oldIt != m_midMeshDrawTraceByCoord.end() ? oldIt->second.signature : 0u;
+                const char* change = isNew ? "new" : (signatureChanged ? "signature" : "dirty");
+                if (isNew) {
+                    ++newRows;
+                } else if (signatureChanged) {
+                    ++signatureRows;
+                } else {
+                    ++dirtyOnlyRows;
+                }
+                logDrawRow(
+                    change, entry.coord, entry.bin, cause, entry.faceCount, oldFaceCount,
+                    entry.mergeCells, entry.childMask, entry.signature, oldSig);
+                m_midMeshDrawTraceByCoord[entry.coord] = {
+                    entry.signature,
+                    entry.faceCount,
+                    entry.mergeCells,
+                    entry.childMask,
+                    entry.directionMask
+                };
+            }
+            spdlog::info(
+                "MIDMESH_DRAW_TRACE frame={} emitted={} dirty={} removed={} changes={} "
+                "new={} signature={} dirtyOnly={} rows={} dropped={}",
+                m_lastStatsFrame, static_cast<uint32_t>(traceDrawEntries.size()),
+                static_cast<uint32_t>(outSnapshot.dirtyBricks.size()),
+                static_cast<uint32_t>(outSnapshot.removedBricks.size()),
+                changed, newRows, signatureRows, dirtyOnlyRows, rows, dropped);
+        }
         m_midMeshEmittedCoords = std::move(emittedThisBuild);
+        if (traceWave) {
+            m_midMeshTraceEmittedBinByCoord = std::move(traceCurrentBins);
+        }
     }
     // Stale-tile age + pending count (no-hole budget telemetry). A pending tile is one whose
     // re-extract was deferred and is still drawing stale faces; its age is builds since it was
@@ -8392,11 +10543,12 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
     // Loop 1 attribution (unconditional, one line per actual build): split buildMs into the
     // computeTileLod scan vs extraction vs assembly, so the dominant cost is MEASURED not inferred.
     spdlog::info(
-        "MIDMESH_BUILDSPLIT frame={} lodScanMs={:.2f} lodCalls={} preExtractMs={:.2f} preExtractTiles={} extractMs={:.2f} assemblyMs={:.2f} emitted={} reExtract={} lodCache={} "
+        "MIDMESH_BUILDSPLIT frame={} lodScanMs={:.2f} lodCalls={} preExtractMs={:.2f} preExtractTiles={} extractMs={:.2f} assemblyMs={:.2f} emitted={} reExtract={} lodCache={} visibleHold=new/dirty:{}/{} "
         "drr=used/keyMis/cullMis/noBox/noInt/bound/large:{}/{}/{}/{}/{}/{}/{} drrMs=used/full:{:.2f}/{:.2f} "
         "drrTime=region/fullRef:{:.3f}/{:.3f}",
         m_lastStatsFrame, lodScanMsAccum, lodScanCalls, preExtractMsAccum, preExtractTileCount, extractMsAccum, assemblyMsAccum,
         emittedTiles, rebuiltThisBuild, buildConfig.lodCache ? 1 : 0,
+        visibleSuppressedNewUploads, visibleSuppressedDirtyUploads,
         drrUsed, drrKeyMismatch, drrCullMiss, drrNoEditBox, drrNoIntersect, drrBoundary, drrTooLarge, drrUsedMs, drrFullMs,
         drrRegionTimeMs, drrFullRefTimeMs);
     if (rebuiltThisBuild > 0u || missNew + missRecenter + missLod + missContent + missChild + missBuildVer > 0u) {
@@ -8405,6 +10557,88 @@ bool SparseClipmapTileCache::BuildMidHeightSurfaceSnapshot(
             m_lastStatsFrame, emittedTiles, rebuiltThisBuild, extractMsAccum, assemblyMsAccum, skipFullAssembly ? 1 : 0,
             m_lastMidMeshPendingCount, m_lastMidMeshMaxStaleAge,
             missNew, missRecenter, missLod, missContent, missChild, missBuildVer);
+    }
+    if (traceWave) {
+        uint32_t totalResident = 0;
+        uint32_t totalEmitted = 0;
+        uint64_t totalFaces = 0;
+        uint32_t totalDirty = 0;
+        uint32_t totalRemoved = 0;
+        uint32_t totalCulled = 0;
+        uint32_t totalPreExtract = 0;
+        uint32_t totalReExtract = 0;
+        uint32_t totalDeferred = 0;
+        uint32_t totalLodMerged = 0;
+        uint32_t totalChildSuppressed = 0;
+        uint32_t firstHotBin = UINT32_MAX;
+        uint32_t lastHotBin = 0;
+        for (uint32_t binIndex = 0; binIndex < static_cast<uint32_t>(traceBins.size()); ++binIndex) {
+            const MidMeshWaveTraceBin& bin = traceBins[binIndex];
+            totalResident += bin.resident;
+            totalEmitted += bin.emitted;
+            totalFaces += bin.faces;
+            totalDirty += bin.dirty;
+            totalRemoved += bin.removed;
+            totalCulled += bin.culled;
+            totalPreExtract += bin.preExtract;
+            totalReExtract += bin.reExtract;
+            totalDeferred += bin.deferred;
+            totalLodMerged += bin.lodMerged;
+            totalChildSuppressed += bin.childSuppressed;
+            const bool hot =
+                bin.dirty != 0u ||
+                bin.removed != 0u ||
+                bin.preExtract != 0u ||
+                bin.reExtract != 0u ||
+                bin.deferred != 0u ||
+                bin.missNew != 0u ||
+                bin.missRecenter != 0u ||
+                bin.missLod != 0u ||
+                bin.missContent != 0u ||
+                bin.missChild != 0u ||
+                bin.missBuildVer != 0u;
+            if (hot) {
+                firstHotBin = std::min(firstHotBin, binIndex);
+                lastHotBin = std::max(lastHotBin, binIndex);
+            }
+        }
+        spdlog::info(
+            "MIDMESH_WAVE_TRACE frame={} build={} cam=({:.1f},{:.1f},{:.1f}) binSize={} bins={} minD={:.1f} maxD={:.1f} cull={} skipAssembly={} "
+            "resident={} emitted={} faces={} dirty={} removed={} culled={} preExtract={} reExtract={} deferred={} lodMerged={} childSuppressed={} hotBin={}..{}",
+            m_lastStatsFrame, m_midMeshBuildCounter,
+            buildConfig.cameraX, buildConfig.cameraY, buildConfig.cameraZ,
+            traceBinSize, traceMaxBins, minDistance, maxDistance,
+            buildConfig.distanceCull ? 1 : 0, skipFullAssembly ? 1 : 0,
+            totalResident, totalEmitted, totalFaces, totalDirty, totalRemoved, totalCulled,
+            totalPreExtract, totalReExtract, totalDeferred, totalLodMerged, totalChildSuppressed,
+            firstHotBin == UINT32_MAX ? 0u : firstHotBin,
+            firstHotBin == UINT32_MAX ? 0u : lastHotBin);
+        for (uint32_t binIndex = 0; binIndex < static_cast<uint32_t>(traceBins.size()); ++binIndex) {
+            const MidMeshWaveTraceBin& bin = traceBins[binIndex];
+            const bool hot =
+                bin.dirty != 0u ||
+                bin.removed != 0u ||
+                bin.preExtract != 0u ||
+                bin.reExtract != 0u ||
+                bin.deferred != 0u ||
+                bin.missNew != 0u ||
+                bin.missRecenter != 0u ||
+                bin.missLod != 0u ||
+                bin.missContent != 0u ||
+                bin.missChild != 0u ||
+                bin.missBuildVer != 0u;
+            if (!hot) {
+                continue;
+            }
+            spdlog::info(
+                "MIDMESH_WAVE_BIN frame={} bin={} range=[{},{}] resident={} emitted={} faces={} dirty={} removed={} culled={} "
+                "preExtract={} reExtract={} deferred={} lodMerged={} childSuppressed={} miss=new/recenter/lod/content/child/buildver:{}/{}/{}/{}/{}/{}",
+                m_lastStatsFrame, binIndex,
+                binIndex * traceBinSize, (binIndex + 1u) * traceBinSize,
+                bin.resident, bin.emitted, bin.faces, bin.dirty, bin.removed, bin.culled,
+                bin.preExtract, bin.reExtract, bin.deferred, bin.lodMerged, bin.childSuppressed,
+                bin.missNew, bin.missRecenter, bin.missLod, bin.missContent, bin.missChild, bin.missBuildVer);
+        }
     }
     return true;
 }
@@ -8508,6 +10742,81 @@ uint32_t SparseClipmapTileCache::CollectAllResidentMidMeshGpuExtractTiles(
         entry.faceCount = static_cast<uint32_t>(tile.meshCacheFaces.size());
         entry.minY = tile.meshCacheMinY;
         entry.maxY = tile.meshCacheMaxY;
+        out.push_back(entry);
+        ++appended;
+    }
+    return appended;
+}
+
+uint32_t SparseClipmapTileCache::CollectMidMeshPublicationDebugTiles(
+    std::vector<MidMeshPublicationDebugTile>& out) const
+{
+    const uint32_t side = m_config.tileSampleSide;
+    const uint32_t sampleCount = side >= 2u ? side * side : 0u;
+    uint32_t appended = 0u;
+    out.reserve(out.size() + m_tiles.size());
+    for (uint32_t slot = 0u; slot < m_tiles.size(); ++slot) {
+        const TilePayload& tile = m_tiles[slot];
+        if (tile.record.slot == UINT32_MAX) {
+            continue;
+        }
+
+        MidMeshPublicationDebugTile entry;
+        entry.coord = BrickCoord{
+            tile.record.coord.x,
+            tile.record.coord.ring,
+            tile.record.coord.z
+        };
+        entry.slot = slot;
+        entry.currentOriginX = tile.record.originX;
+        entry.currentOriginZ = tile.record.originZ;
+        entry.currentRing = tile.record.coord.ring;
+        entry.currentCellSize = tile.record.cellSize;
+        entry.currentContentSerial = tile.meshContentVersion;
+        entry.packedSamples =
+            sampleCount != 0u && tile.packedSamples.size() >= sampleCount
+            ? tile.packedSamples.data()
+            : nullptr;
+        entry.packedSampleCount =
+            entry.packedSamples ? sampleCount : 0u;
+        entry.desiredBuildVersion = tile.meshDesiredBuildVersion;
+        entry.desiredMergeCells = tile.meshDesiredMergeCells;
+        entry.desiredChildMask = tile.meshDesiredChildMask;
+        entry.cacheContentSerial = tile.meshCacheContentVersion;
+        entry.cacheRevision = tile.meshCacheRevision;
+        entry.cacheBuildVersion = tile.meshCacheBuildVersion;
+        entry.cacheMergeCells = tile.meshCacheMergeCells;
+        entry.cacheChildMask = tile.meshCacheChildMask;
+        entry.cacheOriginX = tile.meshCacheOriginX;
+        entry.cacheOriginZ = tile.meshCacheOriginZ;
+        entry.cacheRing = tile.meshCacheRing;
+        entry.cacheFaceCount =
+            static_cast<uint32_t>(tile.meshCacheFaces.size());
+        entry.cacheCullDistanceEnabled =
+            tile.meshCacheCullDistanceEnabled;
+        entry.cacheCullFrustumEnabled =
+            tile.meshCacheCullFrustumEnabled;
+        entry.cacheCullCameraX = tile.meshCacheCullCameraX;
+        entry.cacheCullCameraZ = tile.meshCacheCullCameraZ;
+        entry.cacheCullMinDistance = tile.meshCacheCullMinDistance;
+        entry.cacheCullMaxDistance = tile.meshCacheCullMaxDistance;
+        entry.cacheCullPadding = tile.meshCacheCullPadding;
+        entry.generationReady =
+            sampleCount != 0u &&
+            tile.record.cellSize > 0.0f &&
+            tile.packedSamples.size() >= sampleCount;
+        entry.cpuMeshReady =
+            entry.generationReady &&
+            tile.meshDesiredValid &&
+            tile.meshCacheValid &&
+            !tile.meshCacheFaces.empty() &&
+            tile.meshCacheContentVersion == tile.meshContentVersion &&
+            tile.meshCacheBuildVersion == tile.meshDesiredBuildVersion &&
+            tile.meshCacheMergeCells == tile.meshDesiredMergeCells &&
+            tile.meshCacheChildMask == tile.meshDesiredChildMask &&
+            tile.meshCacheOriginX == tile.record.originX &&
+            tile.meshCacheOriginZ == tile.record.originZ &&
+            tile.meshCacheRing == tile.record.coord.ring;
         out.push_back(entry);
         ++appended;
     }
@@ -9013,6 +11322,14 @@ void SparseClipmapTileCache::RefreshStats(
     m_stats.voxelRingCount = std::min<uint32_t>(
         static_cast<uint32_t>(m_config.ringCount),
         SPARSE_CLIPMAP_MAX_STATS_RINGS);
+    m_stats.heightPumpQueueMsLastFrame = m_heightPumpQueueMsLastFrame;
+    m_stats.heightPumpDispatchMsLastFrame = m_heightPumpDispatchMsLastFrame;
+    m_stats.heightPumpJoinMsLastFrame = m_heightPumpJoinMsLastFrame;
+    m_stats.heightPumpWorkerMaxMsLastFrame = m_heightPumpWorkerMaxMsLastFrame;
+    m_stats.heightPumpGenerateMsLastFrame = m_heightPumpGenerateMsLastFrame;
+    m_stats.heightPumpCommitMsLastFrame = m_heightPumpCommitMsLastFrame;
+    m_stats.heightPumpPendingTilesLastFrame = m_heightPumpPendingTilesLastFrame;
+    m_stats.heightPumpWorkersLastFrame = m_heightPumpWorkersLastFrame;
     // Always-on coverage and maintenance. This block owns gameplay-visible stats
     // and the prune side effects, so it must stay before the heavy telemetry gate.
     if (m_lastCoverageStatsFrame != m_lastStatsFrame) {

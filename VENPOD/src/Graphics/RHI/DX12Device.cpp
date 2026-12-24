@@ -21,7 +21,8 @@ Result<void> DX12Device::Initialize(const DeviceConfig& config) {
                 // Explicitly set GPU-based validation state
                 debugController1->SetEnableGPUBasedValidation(
                     config.enableGPUValidation ? TRUE : FALSE);
-                debugController1->SetEnableSynchronizedCommandQueueValidation(FALSE);
+                debugController1->SetEnableSynchronizedCommandQueueValidation(
+                    config.enableGPUValidation ? TRUE : FALSE);
                 if (config.enableGPUValidation) {
                     spdlog::info("GPU-based validation enabled");
                 } else {

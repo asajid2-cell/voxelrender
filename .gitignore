@@ -45,6 +45,9 @@ VENPOD/venpod_far_svo_cache_*.bin
 VENPOD/venpod_capture.png
 VENPOD/build/bin/venpod_runtime.log
 VENPOD/build/logs/
+VENPOD/captures/
+VENPOD/logs/
+VENPOD/nul
 
 # Local agent/editor state
 .claude/
@@ -53,6 +56,10 @@ VENPOD/build/logs/
 
 # Package manager outputs
 vcpkg_installed/
+
+# Python bytecode
+__pycache__/
+*.pyc
 
 # OS noise
 Thumbs.db

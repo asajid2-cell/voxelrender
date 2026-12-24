@@ -235,6 +235,15 @@ struct SparseClipmapGpuSnapshot {
     uint32_t frameIndex = 0;
 };
 
+struct MidMeshNeighborDrawableIdentity {
+    BrickCoord coord;
+    uint64_t contentSerial = 0;
+    uint64_t cacheRevision = 0;
+    uint32_t buildVersion = 0xFFFFFFFFu;
+    uint32_t mergeCells = 0xFFFFFFFFu;
+    uint32_t childMask = 0xFFFFFFFFu;
+};
+
 struct SparseMidHeightSurfaceBuildConfig {
     uint32_t maxFaces = 0;
     uint32_t maxTiles = 0;
@@ -302,7 +311,65 @@ struct SparseMidHeightSurfaceBuildConfig {
     // contiguous count-chunks) to balance the ~50x-skewed per-tile cost -> higher effective
     // parallelism on the editing burst. Behavior-identical. OFF => contiguous chunks.
     bool workStealExtract = false;
+    // Parent/child mid-mesh ownership handoff:
+    //   0 = legacy: parent suppresses a quadrant as soon as child samples are resident.
+    //   1 = parent suppresses only quadrants whose child already has a render-ready CPU mesh.
+    //   2 = atomic 2x2 handoff: all four child meshes must be render-ready before parent yields.
+    // Children are held while their resident parent has not yielded their quadrant, so the switch
+    // happens as a coherent parent/child publish instead of a sample-arrival wave. Experimental;
+    // default off because the render-ready handoff probe can expose blocky underdraw in motion.
+    uint32_t childHandoffMode = 0;
+    // Debug-only spatial trace for visible mid-mesh churn. When enabled, each build bins
+    // emitted/dirty/removed/re-extracted/LOD/cull counts by camera distance so a visual
+    // propagation wave can be matched to the exact mid-mesh mechanism.
+    bool debugWaveTrace = false;
+    uint32_t debugWaveTraceBinSize = 256;
+    uint32_t debugWaveTraceMaxBins = 48;
+    bool debugDrawTrace = false;
+    uint32_t debugDrawTraceMaxRows = 256;
+    // 0 = off, 1 = mark new-to-GPU dirty uploads, 2 = mark all dirty uploads.
+    uint32_t debugWavePixelMode = 0;
+    bool debugDisableChildSuppression = false;
+    bool debugDisableSkirts = false;
+    // Diagnostic replacement for unconditional tile-border skirts. A seam is
+    // emitted only against the active touching neighbor whose current mesh is
+    // already GPU-drawable, including boundaries that skip a fully yielded LOD.
+    // The caller supplies the pre-build drawable mirror so sample residency
+    // cannot masquerade as render ownership.
+    bool debugNeighborStitch = false;
+    bool debugNeighborStitchAtomicClosure = false;
+    const std::vector<MidMeshNeighborDrawableIdentity>*
+        debugNeighborStitchDrawableIdentities = nullptr;
+    bool debugDisableDirtyRedraw = false;
+    bool debugSuppressNearDirtyUpload = false;
+    float debugSuppressNearDirtyUploadDistance = 0.0f;
+    // Debug-only publication contract probe. Records the exact coordinates hidden by
+    // visible first-publish/dirty holds so the caller can compare CPU intent against
+    // the GPU drawable mirror. No build or upload behavior changes.
+    bool debugPublicationContract = false;
+    bool suppressVisibleDirtyUpload = true;
+    bool suppressVisibleNewUpload = false;
+    float suppressVisibleDirtyUploadPadding = 128.0f;
     bool emitWater = true;
+    // Y-AWARE edit suppression: skip a mesh cell for a brush edit only when the
+    // edit's Y range intersects the cell's surface band. OFF => old XZ-only rule
+    // (any edit suppresses the whole column below it -- reference/A/B only; it
+    // punched permanent ground holes below mid-air strokes).
+    bool editSuppressYAware = true;
+    // LIVE STROKE WINDOW: while a brush stroke is active (edit window open), fall
+    // back to the permissive XZ-only suppression so the raymarch renders the
+    // in-progress stroke live (the mesh stencil-blocks the raymarch; without the
+    // window, painted air blobs are invisible until their exact-surface meshes
+    // publish). When the window closes the caller re-queues the edited height
+    // tiles and the Y-aware rule heals the mesh over air-stroke columns.
+    bool editStrokeLiveWindow = false;
+    // BACKFILL BOUND: suppress mesh cells for edits only within this camera
+    // distance (the near-exact + mid-voxel layers' reach, i.e. where an
+    // edit-aware renderer exists to own the yielded pixels). Beyond it the
+    // procedural mesh stays -- a stale-solid surface at range beats a ghost
+    // hole showing the far fallback (edits there render once bricks stream
+    // in and a later rebuild re-yields). 0 = unlimited (old behavior).
+    float editSuppressMaxDistance = 0.0f;
     bool distanceCull = true;
     bool frustumCull = false;
     float cameraX = 0.0f;
@@ -356,6 +423,14 @@ struct SparseClipmapCacheStats {
     uint32_t voxelInterestBudgetedRebuildsLastFrame = 0;
     float pumpHeightMsLastFrame = 0.0f;
     float pumpVoxelMsLastFrame = 0.0f;
+    float heightPumpQueueMsLastFrame = 0.0f;
+    float heightPumpDispatchMsLastFrame = 0.0f;
+    float heightPumpJoinMsLastFrame = 0.0f;
+    float heightPumpWorkerMaxMsLastFrame = 0.0f;
+    float heightPumpGenerateMsLastFrame = 0.0f;
+    float heightPumpCommitMsLastFrame = 0.0f;
+    uint32_t heightPumpPendingTilesLastFrame = 0;
+    uint32_t heightPumpWorkersLastFrame = 0;
     uint32_t backlogAwarePumpActive = 0;
     float pumpBudgetMs = 0.0f;
     uint32_t pumpBudgetHitLastFrame = 0;
@@ -581,6 +656,41 @@ struct MidMeshGpuExtractDirtyTile {
     int32_t maxY = 0;
 };
 
+// Debug-only publication projection. The live tile and cached mesh identities
+// stay separate so recycled slots and stale caches cannot masquerade as current.
+struct MidMeshPublicationDebugTile {
+    BrickCoord coord;
+    uint32_t slot = UINT32_MAX;
+    int32_t currentOriginX = 0;
+    int32_t currentOriginZ = 0;
+    int32_t currentRing = -1;
+    float currentCellSize = 0.0f;
+    uint64_t currentContentSerial = 0;
+    const uint32_t* packedSamples = nullptr;
+    uint32_t packedSampleCount = 0;
+    uint32_t desiredBuildVersion = 0xFFFFFFFFu;
+    uint32_t desiredMergeCells = 0xFFFFFFFFu;
+    uint32_t desiredChildMask = 0xFFFFFFFFu;
+    uint64_t cacheContentSerial = UINT64_MAX;
+    uint64_t cacheRevision = 0;
+    uint32_t cacheBuildVersion = 0xFFFFFFFFu;
+    uint32_t cacheMergeCells = 0xFFFFFFFFu;
+    uint32_t cacheChildMask = 0xFFFFFFFFu;
+    int32_t cacheOriginX = INT32_MIN;
+    int32_t cacheOriginZ = INT32_MIN;
+    int32_t cacheRing = -1;
+    uint32_t cacheFaceCount = 0;
+    bool cacheCullDistanceEnabled = false;
+    bool cacheCullFrustumEnabled = false;
+    float cacheCullCameraX = 0.0f;
+    float cacheCullCameraZ = 0.0f;
+    float cacheCullMinDistance = 0.0f;
+    float cacheCullMaxDistance = 0.0f;
+    float cacheCullPadding = 0.0f;
+    bool generationReady = false;
+    bool cpuMeshReady = false;
+};
+
 // Phase B1.3e (GPU edit-footprint suppression, READ-ONLY projection). One edited-cell
 // XZ box in WORLD-VOXEL coordinates - byte-identical to the CPU build's internal
 // `EditXzBox` (SparseClipmap.cpp extractTileMesh). The GPU mirrors the CPU's
@@ -723,6 +833,18 @@ public:
     // Changed tiles that were deferred (over maxRebuildTiles) in the last build. >0 means
     // the mid-mesh is mid-catch-up; the caller should re-fire the build next frame.
     uint32_t LastMidMeshDeferredTiles() const { return m_lastMidMeshDeferredTiles; }
+    uint32_t LastMidMeshNeighborStitchPendingTiles() const {
+        return m_lastMidMeshNeighborStitchPendingTiles;
+    }
+    const std::vector<BrickCoord>& LastMidMeshVisibleSuppressedNewCoords() const {
+        return m_lastMidMeshVisibleSuppressedNewCoords;
+    }
+    const std::vector<BrickCoord>& LastMidMeshVisibleSuppressedDirtyCoords() const {
+        return m_lastMidMeshVisibleSuppressedDirtyCoords;
+    }
+    const std::vector<BrickCoord>& LastMidMeshHeldChildCoords() const {
+        return m_lastMidMeshHeldChildCoords;
+    }
     // Phase B1.3f-d read-only CPU-displaced telemetry: the last build's total CPU
     // extractTileMesh time + the number of tiles it (re)extracted. The GPU-extract corpus
     // harness pairs this with the per-tile GPU dispatch time to weigh CPU saved vs GPU added.
@@ -750,6 +872,8 @@ public:
     void ForceMidMeshFullReseed() {
         m_midMeshEmittedCoords.clear();
         m_midMeshDirtyCoords.clear();
+        m_midMeshHeldChildCatchupCoords.clear();
+        m_midMeshDrawTraceByCoord.clear();
     }
     // Phase B1.1: project the dirty tiles of the last BuildMidHeightSurfaceSnapshot
     // into per-tile GPU extraction INPUT records (slot + persistent sample pointer +
@@ -774,6 +898,8 @@ public:
     // B13fa toggle in the caller.
     uint32_t CollectAllResidentMidMeshGpuExtractTiles(
         std::vector<MidMeshGpuExtractDirtyTile>& out) const;
+    uint32_t CollectMidMeshPublicationDebugTiles(
+        std::vector<MidMeshPublicationDebugTile>& out) const;
     // Total resident mid-mesh tiles currently tracked (occupied tile slots). Used by
     // the GPU-extract instrumentation to prove dirty-scaling (uploadTiles << this).
     uint32_t MidMeshTrackedTileCount() const;
@@ -1024,9 +1150,11 @@ private:
         uint64_t meshContentVersion = 0;
         std::vector<SparseSurfaceFace> meshCacheFaces;
         uint64_t meshCacheContentVersion = UINT64_MAX;
+        uint64_t meshCacheRevision = 0;
         uint32_t meshCacheMergeCells = 0xFFFFFFFFu;
         uint32_t meshCacheChildMask = 0xFFFFFFFFu;
         uint32_t meshCacheBuildVersion = 0xFFFFFFFFu;
+        uint64_t meshCacheNeighborSignature = UINT64_MAX;
         int32_t meshCacheOriginX = INT32_MIN;
         int32_t meshCacheOriginZ = INT32_MIN;
         int32_t meshCacheRing = -1;
@@ -1048,6 +1176,10 @@ private:
         int32_t meshCacheMaxX = 0;
         int32_t meshCacheMaxY = 0;
         int32_t meshCacheMaxZ = 0;
+        uint32_t meshDesiredBuildVersion = 0xFFFFFFFFu;
+        uint32_t meshDesiredMergeCells = 0xFFFFFFFFu;
+        uint32_t meshDesiredChildMask = 0xFFFFFFFFu;
+        bool meshDesiredValid = false;
         // Phase B1.3f-c (GPU camera-distance cull parity, READ-ONLY annotation): record the
         // EXACT distance-cull parameters the build used when it extracted meshCacheFaces, so a
         // gated read-only accessor (MidMeshTileCullBlockMaskBySlot) can re-run the IDENTICAL
@@ -1058,6 +1190,7 @@ private:
         // cull decision, the geometry, or extractTileMesh's algorithm (parallel to the other
         // meshCache* fields). Default = cull off (no faces removed) until a build records them.
         bool meshCacheCullDistanceEnabled = false;
+        bool meshCacheCullFrustumEnabled = false;
         float meshCacheCullCameraX = 0.0f;
         float meshCacheCullCameraZ = 0.0f;
         float meshCacheCullMinDistance = 0.0f;
@@ -1301,6 +1434,14 @@ private:
     std::unordered_map<uint64_t, VoxelColumnSample> m_sharedVoxelColumnCache;
     InterestSignature m_lastInterestSignature;
     bool m_lastInterestSignatureValid = false;
+    // Churn hysteresis (Loop 101): a changed signature must repeat for one
+    // extra frame before it forces a full rebuild (quantum-boundary oscillation
+    // under edit-walks fired rebuilds every 2-3 frames otherwise).
+    InterestSignature m_pendingInterestSignature;
+    bool m_pendingInterestSignatureValid = false;
+    float m_lastInterestRebuildCameraX = 0.0f;
+    float m_lastInterestRebuildCameraY = 0.0f;
+    float m_lastInterestRebuildCameraZ = 0.0f;
     InterestSignature m_lastVoxelInterestSignature;
     bool m_lastVoxelInterestSignatureValid = false;
     uint32_t m_lastVoxelInterestBuildFrame = 0;
@@ -1319,6 +1460,18 @@ private:
     // has populated the GPU mirrors, so dirty uploads are now valid.
     std::unordered_set<BrickCoord, BrickCoordHash> m_midMeshDirtyCoords;
     std::unordered_set<BrickCoord, BrickCoordHash> m_midMeshEmittedCoords;
+    std::vector<BrickCoord> m_lastMidMeshVisibleSuppressedNewCoords;
+    std::vector<BrickCoord> m_lastMidMeshVisibleSuppressedDirtyCoords;
+    std::vector<BrickCoord> m_lastMidMeshHeldChildCoords;
+    std::unordered_map<BrickCoord, uint32_t, BrickCoordHash> m_midMeshTraceEmittedBinByCoord;
+    struct MidMeshDrawTraceState {
+        uint64_t signature = 0;
+        uint32_t faceCount = 0;
+        uint32_t mergeCells = 0;
+        uint32_t childMask = 0;
+        uint32_t directionMask = 0;
+    };
+    std::unordered_map<BrickCoord, MidMeshDrawTraceState, BrickCoordHash> m_midMeshDrawTraceByCoord;
     // No-hole budget telemetry (and the seed of a real dirty worklist): tiles whose
     // re-extraction was deferred by the time budget, keyed to the build counter at which
     // they were first deferred, so we can report how long any tile has been drawing stale
@@ -1326,6 +1479,9 @@ private:
     // re-extracts. m_midMeshBuildCounter ticks once per build that runs (during a drain the
     // catchup forces a build every frame, so build age ~= frame age = edit-lag frames).
     std::unordered_map<BrickCoord, uint64_t, BrickCoordHash> m_midMeshTileDeferredSince;
+    // Children held behind a coarser parent after their CPU mesh became ready. This is a
+    // one-shot catch-up trigger: the next build can let the parent yield and publish the child.
+    std::unordered_set<BrickCoord, BrickCoordHash> m_midMeshHeldChildCatchupCoords;
     uint64_t m_midMeshBuildCounter = 0;
     uint32_t m_lastMidMeshMaxStaleAge = 0;
     uint32_t m_lastMidMeshPendingCount = 0;
@@ -1345,6 +1501,7 @@ private:
     bool m_statsHeavyRefreshOncePerFrame = false;
     bool m_statsHeavyTelemetryRequestedThisFrame = false;
     uint32_t m_lastMidMeshDeferredTiles = 0;
+    uint32_t m_lastMidMeshNeighborStitchPendingTiles = 0;
     float m_lastCameraYForStats = 0.0f;
     uint32_t m_interestReusedLastFrame = 0;
     uint32_t m_pumpBudgetHitLastFrame = 0;
@@ -1403,6 +1560,14 @@ private:
     uint32_t m_parallelVoxelPumpBricksLastFrame = 0;
     uint32_t m_parallelVoxelPumpWorkersLastFrame = 0;
     float m_parallelVoxelPumpWallMsLastFrame = 0.0f;
+    float m_heightPumpQueueMsLastFrame = 0.0f;
+    float m_heightPumpDispatchMsLastFrame = 0.0f;
+    float m_heightPumpJoinMsLastFrame = 0.0f;
+    float m_heightPumpWorkerMaxMsLastFrame = 0.0f;
+    float m_heightPumpGenerateMsLastFrame = 0.0f;
+    float m_heightPumpCommitMsLastFrame = 0.0f;
+    uint32_t m_heightPumpPendingTilesLastFrame = 0;
+    uint32_t m_heightPumpWorkersLastFrame = 0;
     uint32_t m_asyncNoncriticalGenerationEnqueuedLastFrame = 0;
     uint32_t m_asyncNoncriticalGenerationCompletedLastFrame = 0;
     uint32_t m_asyncNoncriticalGenerationAppliedLastFrame = 0;
@@ -1452,10 +1617,12 @@ private:
     uint32_t m_visiblePriorityTaggedLastFrame = 0;
     uint32_t m_visiblePriorityPrioritizedLastFrame = 0;
     float m_effectivePumpBudgetMsLastFrame = 0.0f;
+    float m_heightPumpLastNonzeroMsPerTile = 0.0f;
     SparseClipmapCacheStats m_stats;
     uint32_t m_dirtySerial = 0;
     uint32_t m_heightDirtySerial = 0;
     uint32_t m_voxelDirtySerial = 0;
+    uint64_t m_midMeshContentSerial = 0;
     uint32_t m_dirtyHeightStartSlot = UINT32_MAX;
     uint32_t m_dirtyHeightEndSlot = 0;
     uint32_t m_dirtyVoxelStartSlot = UINT32_MAX;
@@ -1489,6 +1656,13 @@ private:
     bool BrickIntersectsEditOverlays(
         int32_t originX, int32_t originY, int32_t originZ,
         int32_t worldSize, int32_t halo) const;
+    // Per-coord form: resolves the brick's world AABB from its clipmap coord
+    // (same math as GenerateVoxelBrickPayload) and tests overlay overlap. Gates
+    // async voxel generation enqueue/apply so only edit-overlapping bricks stay
+    // on the edit-aware sync path.
+    bool VoxelBrickCoordIntersectsEditOverlays(
+        const SparseVoxelClipmapCoord& coord,
+        const SparseClipmapPolicy& policy) const;
 };
 
 } // namespace VENPOD::Simulation

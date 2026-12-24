@@ -45,7 +45,11 @@ struct PSInput {
 };
 
 struct PSOutput {
-    float4 color : SV_Target;
+    float4 color : SV_Target0;
+#ifdef VENPOD_TERRAIN_EVIDENCE
+    uint owner : SV_Target1;
+    float selectedDepth : SV_Target2;
+#endif
 };
 
 static const uint  DAG_LEAF_FLAG = 1u;
@@ -222,6 +226,10 @@ float DagDistanceToPageExit(float3 pos, float3 rd, float pageSize) {
 PSOutput main(PSInput input) {
     PSOutput output;
     output.color = float4(0.0f, 0.0f, 0.0f, 0.0f);
+#ifdef VENPOD_TERRAIN_EVIDENCE
+    output.owner = 0u;
+    output.selectedDepth = 1.0f;
+#endif
 
     float3 ro = frame.cameraPosition.xyz;
     float3 forward = frame.cameraForward.xyz;
@@ -277,6 +285,9 @@ PSOutput main(PSInput input) {
     }
 
     if (!anyHit) {
+#ifdef VENPOD_TERRAIN_EVIDENCE
+        discard;
+#endif
         return output;  // miss -> alpha 0, existing sky/fallback shows through
     }
 
@@ -284,5 +295,18 @@ PSOutput main(PSInput input) {
     float3 sunDir = normalize(frame.sunDirection.xyz + float3(0.0f, 1e-4f, 0.0f));
     float diffuse = saturate(dot(nearestN, sunDir)) * 0.7f + 0.3f;
     output.color = float4(baseColor * diffuse, 1.0f);  // alpha 1 -> DAG owns this pixel
+#ifdef VENPOD_TERRAIN_EVIDENCE
+    static const float kNearPlane = 0.05f;
+    static const float kFarPlane = 10000.0f;
+    const float viewZ =
+        max(dot(rd, frame.cameraForward.xyz) * nearestT, kNearPlane);
+    output.owner = 5u;
+    output.selectedDepth =
+        min(
+            saturate(
+                (viewZ - kNearPlane) /
+                (kFarPlane - kNearPlane)),
+            0.999999f);
+#endif
     return output;
 }

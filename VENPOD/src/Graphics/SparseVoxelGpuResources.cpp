@@ -481,6 +481,20 @@ Result<void> SparseVoxelGpuResources::Initialize(
         Shutdown();
         return Error("Failed to create sparse render ownership UAV: {}", result.error());
     }
+    result = m_renderOwnershipClearUpload.Initialize(
+        device,
+        std::max<uint64_t>(m_stats.renderOwnershipBytes, 256u),
+        "SparseRenderOwnershipClearUpload");
+    if (!result) {
+        Shutdown();
+        return Error(
+            "Failed to create sparse render ownership clear upload: {}",
+            result.error());
+    }
+    std::memset(
+        m_renderOwnershipClearUpload.GetMappedData(),
+        0,
+        static_cast<size_t>(m_stats.renderOwnershipBytes));
 
     for (uint32_t i = 0; i < config.uploadRingSlots; ++i) {
         char name[64] = {};
@@ -611,6 +625,7 @@ void SparseVoxelGpuResources::Shutdown() {
     for (auto& readback : m_renderOwnershipReadback) {
         readback.Shutdown();
     }
+    m_renderOwnershipClearUpload.Shutdown();
     m_renderOwnership.Shutdown();
     m_brushFeedback.Shutdown();
     m_missFeedback.Shutdown();
@@ -1618,15 +1633,19 @@ void SparseVoxelGpuResources::PrepareRenderOwnershipWrite(ID3D12GraphicsCommandL
         return;
     }
 
-    m_renderOwnership.TransitionTo(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    const uint32_t clearValues[4] = { 0u, 0u, 0u, 0u };
-    commandList->ClearUnorderedAccessViewUint(
-        m_renderOwnership.GetShaderVisibleUAV().gpu,
-        m_renderOwnership.GetStagingUAV().cpu,
+    if (!m_renderOwnershipClearUpload.GetResource()) {
+        return;
+    }
+    m_renderOwnership.TransitionTo(commandList, D3D12_RESOURCE_STATE_COPY_DEST);
+    commandList->CopyBufferRegion(
         m_renderOwnership.GetResource(),
-        clearValues,
-        0,
-        nullptr);
+        0u,
+        m_renderOwnershipClearUpload.GetResource(),
+        0u,
+        m_stats.renderOwnershipBytes);
+    m_renderOwnership.TransitionTo(
+        commandList,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 }
 
 void SparseVoxelGpuResources::QueueRenderOwnershipReadback(
@@ -1709,6 +1728,13 @@ bool SparseVoxelGpuResources::RetireRenderOwnership(uint32_t frameIndex) {
     m_stats.renderOwnerFarHeightFarPageMissingPixelsLastRetire = mapped[27];
     m_stats.renderOwnerFarHeightFarPageOutOfGridPixelsLastRetire = mapped[28];
     m_stats.renderOwnerFarHeightMidSampleCountLastRetire = mapped[29];
+    m_stats.renderOwnerExactSurfaceFragmentsLastRetire = mapped[30];
+    m_stats.renderOwnerMidSurfaceFragmentsLastRetire = mapped[31];
+    m_stats.renderOwnerProtectedMidSurfaceFragmentsLastRetire = mapped[32];
+    m_stats.renderOwnerProtectedExactSurfaceFragmentsLastRetire = mapped[33];
+    m_stats.renderOwnerProtectedMidVoxelPixelsLastRetire = mapped[34];
+    m_stats.renderOwnerProtectedFarSvoPixelsLastRetire = mapped[35];
+    m_stats.renderOwnerProtectedFarHeightPixelsLastRetire = mapped[36];
     m_stats.renderOwnerUnsafeMissSampleStoredLastRetire = 0;
     for (uint32_t sampleSlot = 0;
          sampleSlot < kSparseRenderOwnershipUnsafeSampleCapacity &&
@@ -1763,18 +1789,25 @@ bool SparseVoxelGpuResources::RetireRenderOwnership(uint32_t frameIndex) {
     m_stats.renderOwnerFrameLastRetire = payloadFrame;
     if (m_stats.renderOwnerTotalPixelsLastRetire > 0) {
         spdlog::info(
-            "PERF_RENDER_OWNERSHIP retireFrame={} shaderFrame={} total={} near={} surfaceFragments={} farSurface={} midVoxel={} midVoxelInteriorFallback={} midHeight={} farSvo={} farHeight={} farWater={} waterContext={} valleyAtmosphere={} sky={} miss={} unsafeNearMiss={} lodParentHeld={} parentHeldUntilChildrenReady={} unsafeSample={}/{},{},{} dist={} farHeightReason=continuity/midMissing/midAir/midSolid/farPagePresent/farPageMissing/farPageOutGrid/midSamples/stored:{}/{}/{}/{}/{}/{}/{}/{}/{}",
+            "PERF_RENDER_OWNERSHIP retireFrame={} shaderFrame={} total={} near={} surfaceFragments={} exactSurfaceFragments={} midSurfaceFragments={} protectedMidSurfaceFragments={} protectedExactSurfaceFragments={} farSurface={} midVoxel={} protectedMidVoxel={} midVoxelInteriorFallback={} midHeight={} farSvo={} protectedFarSvo={} farHeight={} protectedFarHeight={} farWater={} waterContext={} valleyAtmosphere={} sky={} miss={} unsafeNearMiss={} lodParentHeld={} parentHeldUntilChildrenReady={} unsafeSample={}/{},{},{} dist={} farHeightReason=continuity/midMissing/midAir/midSolid/farPagePresent/farPageMissing/farPageOutGrid/midSamples/stored:{}/{}/{}/{}/{}/{}/{}/{}/{}",
             frameIndex,
             m_stats.renderOwnerFrameLastRetire,
             m_stats.renderOwnerTotalPixelsLastRetire,
             m_stats.renderOwnerNearPixelsLastRetire,
             m_stats.renderOwnerSurfacePixelsLastRetire,
+            m_stats.renderOwnerExactSurfaceFragmentsLastRetire,
+            m_stats.renderOwnerMidSurfaceFragmentsLastRetire,
+            m_stats.renderOwnerProtectedMidSurfaceFragmentsLastRetire,
+            m_stats.renderOwnerProtectedExactSurfaceFragmentsLastRetire,
             m_stats.renderOwnerFarSurfacePixelsLastRetire,
             m_stats.renderOwnerMidVoxelPixelsLastRetire,
+            m_stats.renderOwnerProtectedMidVoxelPixelsLastRetire,
             m_stats.renderOwnerMidInteriorFallbackPixelsLastRetire,
             m_stats.renderOwnerMidHeightPixelsLastRetire,
             m_stats.renderOwnerFarSvoPixelsLastRetire,
+            m_stats.renderOwnerProtectedFarSvoPixelsLastRetire,
             m_stats.renderOwnerFarHeightPixelsLastRetire,
+            m_stats.renderOwnerProtectedFarHeightPixelsLastRetire,
             m_stats.renderOwnerFarWaterPixelsLastRetire,
             m_stats.renderOwnerWaterContextPixelsLastRetire,
             m_stats.renderOwnerValleyAtmospherePixelsLastRetire,

@@ -1,6 +1,12 @@
 #ifndef VENPOD_TERRAIN_HEIGHT_HLSLI
 #define VENPOD_TERRAIN_HEIGHT_HLSLI
 
+#if defined(VENPOD_TERRAIN_HEIGHT_PRECISE_PARITY)
+#define TH_PRECISE precise
+#else
+#define TH_PRECISE
+#endif
+
 // =============================================================================
 // VENPOD Terrain Height / Material — BYTE-FOR-BYTE HLSL port of the CPU
 // procedural terrain generator. This is a PARITY port: exactness over elegance.
@@ -69,13 +75,27 @@ uint TH_UnpackVariant(uint voxel)  { return (voxel >> 8) & 0xFFu; }
 // -----------------------------------------------------------------------------
 float TH_Smooth01(float value) {
     value = clamp(value, 0.0f, 1.0f);
+#if defined(VENPOD_TERRAIN_HEIGHT_PRECISE_PARITY)
+    TH_PRECISE float squared = value * value;
+    TH_PRECISE float curve = 3.0f - 2.0f * value;
+    TH_PRECISE float result = squared * curve;
+    return result;
+#else
     return value * value * (3.0f - 2.0f * value);
+#endif
 }
 
 float TH_Lerp(float a, float b, float t) {
     // PARITY: C++ form is `a + (b - a) * t` — NOT HLSL lerp() (which is the same
     // algebraically but the intrinsic may FMA-fuse differently). Write it out.
+#if defined(VENPOD_TERRAIN_HEIGHT_PRECISE_PARITY)
+    TH_PRECISE float delta = b - a;
+    TH_PRECISE float scaled = delta * t;
+    TH_PRECISE float result = a + scaled;
+    return result;
+#else
     return a + (b - a) * t;
+#endif
 }
 
 // -----------------------------------------------------------------------------
@@ -150,7 +170,7 @@ float TH_HeightAt(int worldX, int worldZ, uint seed) {
 
     // VISUAL PASS iter1 (landforms): PARITY mirror of CPU HeightAt. broad 145 -> 92,
     // detail 8 -> 3. ridgeHeight kept at 150.
-    float height = -64.0f;
+    TH_PRECISE float height = -64.0f;
     height += broad * 92.0f;
     height += ridgeHeight * 150.0f;
     height += detail * 3.0f;
@@ -591,5 +611,7 @@ bool TH_IsSurfaceNeighbor(uint material, uint neighborMaterial) {
     }
     return false;
 }
+
+#undef TH_PRECISE
 
 #endif // VENPOD_TERRAIN_HEIGHT_HLSLI

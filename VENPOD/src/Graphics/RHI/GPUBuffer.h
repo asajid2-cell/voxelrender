@@ -25,6 +25,7 @@ enum class BufferUsage : uint32_t {
     ConstantBuffer = 8,             // Constant buffer (CBV)
     IndirectArgument = 16,          // Indirect dispatch/draw arguments
     UnorderedAccess = 32,           // UAV access
+    RawBuffer = 64,                 // Raw 32-bit-addressable SRV/UAV
 };
 
 inline BufferUsage operator|(BufferUsage a, BufferUsage b) {
@@ -91,7 +92,15 @@ public:
     D3D12_GPU_VIRTUAL_ADDRESS GetGPUVirtualAddress() const;
     uint64_t GetSize() const { return m_sizeBytes; }
     uint32_t GetStride() const { return m_stride; }
-    uint32_t GetElementCount() const { return m_stride > 0 ? static_cast<uint32_t>(m_sizeBytes / m_stride) : 0; }
+    uint32_t GetElementCount() const {
+        if (HasFlag(m_usage, BufferUsage::RawBuffer)) {
+            return static_cast<uint32_t>(
+                m_sizeBytes / sizeof(uint32_t));
+        }
+        return m_stride > 0
+            ? static_cast<uint32_t>(m_sizeBytes / m_stride)
+            : 0;
+    }
     D3D12_RESOURCE_STATES GetCurrentState() const { return m_currentState; }
     BufferUsage GetUsage() const { return m_usage; }
 

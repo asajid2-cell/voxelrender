@@ -89,6 +89,7 @@ set(VENPOD_SOURCES
     src/Simulation/SparseSurfaceCache.cpp
     src/Simulation/SparseSurfaceExtractor.cpp
     src/Simulation/SparseSurfaceRangeAllocator.cpp
+    src/Simulation/TerrainCoverageOracle.cpp
     src/Simulation/SparseTerrainGenerator.cpp
     src/Simulation/SparseVoxelTypes.cpp
     src/Simulation/SparseVoxelWorld.cpp
@@ -160,6 +161,7 @@ set(VENPOD_HEADERS
     src/Simulation/SparseSurfaceCache.h
     src/Simulation/SparseSurfaceExtractor.h
     src/Simulation/SparseSurfaceRangeAllocator.h
+    src/Simulation/TerrainCoverageOracle.h
     src/Simulation/SparseTerrainGenerator.h
     src/Simulation/SparseVoxelTypes.h
     src/Simulation/SparseVoxelWorld.h
@@ -313,6 +315,7 @@ add_executable(VENPODTests
     src/Simulation/SparseSurfaceCache.cpp
     src/Simulation/SparseSurfaceExtractor.cpp
     src/Simulation/SparseSurfaceRangeAllocator.cpp
+    src/Simulation/TerrainCoverageOracle.cpp
     src/Simulation/SparseTerrainGenerator.cpp
     src/Simulation/SparseVoxelTypes.cpp
     src/Simulation/SparseVoxelWorld.cpp

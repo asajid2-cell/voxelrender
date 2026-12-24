@@ -121,6 +121,14 @@ Result<void> GPUBuffer::Initialize(
     if (sizeBytes == 0) {
         return Error("GPUBuffer::Initialize - sizeBytes must be > 0");
     }
+    if (HasFlag(usage, BufferUsage::RawBuffer) &&
+        (HasFlag(usage, BufferUsage::StructuredBuffer) ||
+         stride != 0u ||
+         (sizeBytes % sizeof(uint32_t)) != 0u)) {
+        return Error(
+            "GPUBuffer::Initialize - raw buffers require stride=0, "
+            "4-byte size alignment, and no StructuredBuffer flag");
+    }
 
     m_pendingInitializationUpload.Reset();
     m_sizeBytes = sizeBytes;
@@ -356,7 +364,10 @@ Result<void> GPUBuffer::CreateSRV(ID3D12Device* device, DescriptorHeapManager& h
     if (!device || !m_resource) {
         return Error("GPUBuffer::CreateSRV - Invalid device or resource");
     }
-    const uint64_t elementCount = StructuredElementCount(m_sizeBytes, m_stride);
+    const bool raw = HasFlag(m_usage, BufferUsage::RawBuffer);
+    const uint64_t elementCount = raw
+        ? m_sizeBytes / sizeof(uint32_t)
+        : StructuredElementCount(m_sizeBytes, m_stride);
     if (!FitsUint32(elementCount)) {
         return Error("GPUBuffer::CreateSRV - element count exceeds D3D12 view limit");
     }
@@ -370,13 +381,16 @@ Result<void> GPUBuffer::CreateSRV(ID3D12Device* device, DescriptorHeapManager& h
     }
 
     D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
-    srvDesc.Format = DXGI_FORMAT_UNKNOWN;
+    srvDesc.Format =
+        raw ? DXGI_FORMAT_R32_TYPELESS : DXGI_FORMAT_UNKNOWN;
     srvDesc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
     srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     srvDesc.Buffer.FirstElement = 0;
     srvDesc.Buffer.NumElements = static_cast<UINT>(elementCount);
-    srvDesc.Buffer.StructureByteStride = m_stride;
-    srvDesc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_NONE;
+    srvDesc.Buffer.StructureByteStride = raw ? 0u : m_stride;
+    srvDesc.Buffer.Flags = raw
+        ? D3D12_BUFFER_SRV_FLAG_RAW
+        : D3D12_BUFFER_SRV_FLAG_NONE;
 
     device->CreateShaderResourceView(m_resource.Get(), &srvDesc, m_stagingSRV.cpu);
 
@@ -394,7 +408,10 @@ Result<void> GPUBuffer::CreateUAV(ID3D12Device* device, DescriptorHeapManager& h
     if (!HasFlag(m_usage, BufferUsage::UnorderedAccess)) {
         return Error("GPUBuffer::CreateUAV - Buffer was not created with UnorderedAccess flag");
     }
-    const uint64_t elementCount = StructuredElementCount(m_sizeBytes, m_stride);
+    const bool raw = HasFlag(m_usage, BufferUsage::RawBuffer);
+    const uint64_t elementCount = raw
+        ? m_sizeBytes / sizeof(uint32_t)
+        : StructuredElementCount(m_sizeBytes, m_stride);
     if (!FitsUint32(elementCount)) {
         return Error("GPUBuffer::CreateUAV - element count exceeds D3D12 view limit");
     }
@@ -408,13 +425,16 @@ Result<void> GPUBuffer::CreateUAV(ID3D12Device* device, DescriptorHeapManager& h
     }
 
     D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc = {};
-    uavDesc.Format = DXGI_FORMAT_UNKNOWN;
+    uavDesc.Format =
+        raw ? DXGI_FORMAT_R32_TYPELESS : DXGI_FORMAT_UNKNOWN;
     uavDesc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
     uavDesc.Buffer.FirstElement = 0;
     uavDesc.Buffer.NumElements = static_cast<UINT>(elementCount);
-    uavDesc.Buffer.StructureByteStride = m_stride;
+    uavDesc.Buffer.StructureByteStride = raw ? 0u : m_stride;
     uavDesc.Buffer.CounterOffsetInBytes = 0;
-    uavDesc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_NONE;
+    uavDesc.Buffer.Flags = raw
+        ? D3D12_BUFFER_UAV_FLAG_RAW
+        : D3D12_BUFFER_UAV_FLAG_NONE;
 
     device->CreateUnorderedAccessView(m_resource.Get(), nullptr, &uavDesc, m_stagingUAV.cpu);
 

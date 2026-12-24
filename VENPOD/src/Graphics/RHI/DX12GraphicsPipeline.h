@@ -72,6 +72,7 @@ struct GraphicsPipelineDesc {
     D3D12_PRIMITIVE_TOPOLOGY_TYPE primitiveTopology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
     D3D12_CULL_MODE cullMode = D3D12_CULL_MODE_NONE;
     D3D12_FILL_MODE fillMode = D3D12_FILL_MODE_SOLID;
+    bool conservativeRaster = false;
     bool frontCounterClockwise = false;
     bool depthEnable = false;
     D3D12_DEPTH_WRITE_MASK depthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
@@ -84,6 +85,9 @@ struct GraphicsPipelineDesc {
     D3D12_STENCIL_OP frontStencilFailOp = D3D12_STENCIL_OP_KEEP;
     D3D12_STENCIL_OP frontStencilDepthFailOp = D3D12_STENCIL_OP_KEEP;
     bool blendEnable = false;
+    // Optional per-target override. When populated, entries map directly to
+    // RTV slots and D3D12 independent blending is enabled.
+    std::vector<uint8_t> blendEnableByTarget;
 
     // Multi-sampling
     UINT sampleCount = 1;
