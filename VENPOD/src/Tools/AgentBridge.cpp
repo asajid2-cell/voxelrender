@@ -944,16 +944,17 @@ struct AgentBridge::Impl {
                 out.push_back('\n');
                 const char* p = out.data();
                 size_t left = out.size();
+                bool sendFailed = false;
                 while (left > 0) {
                     const int sent = send(client, p, static_cast<int>(left), 0);
                     if (sent <= 0) {
-                        m_stop.store(true);
+                        sendFailed = true;
                         break;
                     }
                     p += sent;
                     left -= static_cast<size_t>(sent);
                 }
-                if (m_stop.load()) break;
+                if (sendFailed) break;
             }
         }
     }
