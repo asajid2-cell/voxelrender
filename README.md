@@ -41,6 +41,32 @@ exe) the first time a shader variant is needed:
   voxel world -> physics -> UI -> main loop. A failed init step shows a modal
   error dialog instead of exiting silently.
 
+## Agent bridge (optional)
+
+Set `VENPOD_AGENT_BRIDGE=1` (optional `VENPOD_AGENT_PORT`, default `47820`;
+optional `VENPOD_AGENT_TOKEN`) before launching to expose a localhost
+JSON-lines control/telemetry bridge on `127.0.0.1`. While enabled the bridge
+has exclusive input: physical mouse/keyboard events are ignored, mouse capture
+is skipped, and injected keys are released on clear/disconnect. `rebrun_env.ps1`
+strips `VENPOD_*` environment variables, so pass switches as
+`-Env VENPOD_AGENT_BRIDGE=1 -Env VENPOD_VSYNC=0`.
+
+The thin stdio MCP wrapper is `VENPOD/tools/venpod_mcp/venpod_mcp.py` (stdio
+JSON-RPC; tools `venpod_state`, `venpod_camera`, `venpod_input`,
+`venpod_clear_input`, `venpod_run`, `venpod_perf`, `venpod_pause`,
+`venpod_resume`, `venpod_exit`). Raw bridge commands are newline-delimited
+JSON over TCP: `state`, `camera` (`x/y/z/yaw/pitch/flight/speed`, yaw/pitch in
+radians), `input` (`keys/frames/dx/dy`), `clear_input`, `run` (optional
+teleport, wait ready + `settle_frames`, drive `frames` with keys and per-frame
+`mouse_dx/mouse_dy` at fixed `fixed_dt_ms` default 16.6667, returns motion and
+perf stats), `perf` (`last_n` or `since_frame`/`until_frame`), `pause`,
+`resume`, `exit`.
+
+The engine records a per-frame telemetry ring inside the process (frame
+interval, CPU phase breakdown, GPU timings, ownership counters), independent
+of the runtime log. `run` returns p50/p95/p99 and worst-frame breakdowns for
+the driven window.
+
 ## Controls
 
 | Input | Action |

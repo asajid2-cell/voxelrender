@@ -80,6 +80,9 @@ void InputManager::UpdateKeyMappings() {
 }
 
 void InputManager::ProcessEvent(const SDL_Event& event) {
+    if (m_injectedInputEnabled) {
+        return;
+    }
     switch (event.type) {
         case SDL_EVENT_MOUSE_MOTION:
             if (m_mouseCaptured) {
@@ -155,7 +158,9 @@ void InputManager::ProcessEvent(const SDL_Event& event) {
 }
 
 void InputManager::BeginFrame() {
-    if (!m_mouseCaptured) {
+    if (m_injectedInputEnabled) {
+        m_mouseDelta = m_injectedMouseDelta;
+    } else if (!m_mouseCaptured) {
         // In normal mode, calculate delta from position difference
         m_mouseDelta = m_mousePosition - m_lastMousePosition;
     }
@@ -173,6 +178,11 @@ void InputManager::EndFrame() {
     // In captured mode, reset delta after it's been used
     if (m_mouseCaptured) {
         m_mouseDelta = glm::vec2(0.0f);
+    }
+    if (m_injectedInputEnabled) {
+        m_mouseDelta = glm::vec2(0.0f);
+        m_injectedMouseDelta = glm::vec2(0.0f);
+        m_injectedKeysJustPressed.fill(false);
     }
 
     // Clear "just pressed" flags at end of frame
@@ -217,7 +227,7 @@ glm::vec2 InputManager::GetMouseNDC() const {
 bool InputManager::IsKeyDown(SDL_Keycode key) const {
     SDL_Scancode scancode = SDL_GetScancodeFromKey(key, nullptr);
     if (scancode < 512) {
-        return m_keysDown[scancode];
+        return m_injectedInputEnabled ? m_injectedKeysDown[scancode] : m_keysDown[scancode];
     }
     return false;
 }
@@ -225,9 +235,41 @@ bool InputManager::IsKeyDown(SDL_Keycode key) const {
 bool InputManager::IsKeyPressed(SDL_Keycode key) const {
     SDL_Scancode scancode = SDL_GetScancodeFromKey(key, nullptr);
     if (scancode < 512) {
-        return m_keysJustPressed[scancode];
+        return m_injectedInputEnabled ? m_injectedKeysJustPressed[scancode]
+                                      : m_keysJustPressed[scancode];
     }
     return false;
+}
+
+void InputManager::SetInjectedInputEnabled(bool enabled) {
+    m_injectedInputEnabled = enabled;
+    if (enabled) {
+        m_keysDown.fill(false);
+        m_keysJustPressed.fill(false);
+        m_mouseButtonsDown.fill(false);
+        m_mouseDelta = glm::vec2(0.0f);
+    }
+    m_injectedKeysDown.fill(false);
+    m_injectedKeysJustPressed.fill(false);
+    m_injectedMouseDelta = glm::vec2(0.0f);
+}
+
+void InputManager::SetInjectedKey(SDL_Keycode key, bool down) {
+    SDL_Scancode scancode = SDL_GetScancodeFromKey(key, nullptr);
+    if (scancode >= 512) {
+        return;
+    }
+    if (down && !m_injectedKeysDown[scancode]) {
+        m_injectedKeysJustPressed[scancode] = true;
+    } else if (!down) {
+        m_injectedKeysJustPressed[scancode] = false;
+    }
+    m_injectedKeysDown[scancode] = down;
+}
+
+void InputManager::ClearInjectedKeys() {
+    m_injectedKeysDown.fill(false);
+    m_injectedKeysJustPressed.fill(false);
 }
 
 SDL_Keycode InputManager::GetKeyForAction(KeyAction action) const {

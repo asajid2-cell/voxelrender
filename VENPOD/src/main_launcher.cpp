@@ -32,6 +32,7 @@
 #include "Input/InputManager.h"
 #include "Input/BrushController.h"
 #include "Tools/RunRecorder.h"
+#include "Tools/AgentBridge.h"
 #include "Tools/SamplingProfiler.h"
 #include "UI/ImGuiBackend.h"
 #include "UI/MaterialPalette.h"
@@ -6291,7 +6292,7 @@ int RunSandbox(int argc, char* argv[]) {
     // Camera setup with pitch/yaw for mouse look
     const float fov = 60.0f * 3.14159f / 180.0f;
     const float aspectRatio = static_cast<float>(windowConfig.width) / static_cast<float>(windowConfig.height);
-    const float cameraSpeed = 50.0f;  // Units per second
+    float cameraSpeed = 50.0f;  // Units per second
     const float mouseSensitivity = 0.001f;  // Radians per pixel (halved for better control)
 
     // Spawn above a seeded scenic mesa near origin. The terrain generator has
@@ -7334,6 +7335,34 @@ int RunSandbox(int argc, char* argv[]) {
     glm::vec3 lastSparseResidencyCameraWorld = cameraPos;
     float lastSparseResidencyCameraYaw = cameraYaw;
     float lastSparseResidencyCameraPitch = cameraPitch;
+
+    // Agent bridge (localhost JSON-lines control + telemetry). Off unless
+    // VENPOD_AGENT_BRIDGE=1; when on, injected input is exclusive (physical
+    // mouse/keyboard events are ignored while connected).
+    float dt = 0.0f;
+    Tools::AgentBridge agentBridge;
+    int agentBridgePauseRequest = 0;
+    agentBridge.Initialize();
+    if (agentBridge.IsEnabled()) {
+        Tools::AgentBridgeDeps agentBridgeDeps;
+        agentBridgeDeps.cameraPos = &cameraPos;
+        agentBridgeDeps.cameraYaw = &cameraYaw;
+        agentBridgeDeps.cameraPitch = &cameraPitch;
+        agentBridgeDeps.cameraVelocityY = &cameraVelocityY;
+        agentBridgeDeps.flightMode = &flightMode;
+        agentBridgeDeps.cameraSpeed = &cameraSpeed;
+        agentBridgeDeps.dt = &dt;
+        agentBridgeDeps.running = &running;
+        agentBridgeDeps.pauseRequest = &agentBridgePauseRequest;
+        agentBridgeDeps.frameCount = &frameCount;
+        agentBridgeDeps.lastPhysicsSchedulerCameraWorld = &lastPhysicsSchedulerCameraWorld;
+        agentBridgeDeps.lastSparseResidencyCameraWorld = &lastSparseResidencyCameraWorld;
+        agentBridgeDeps.lastSparseResidencyCameraYaw = &lastSparseResidencyCameraYaw;
+        agentBridgeDeps.lastSparseResidencyCameraPitch = &lastSparseResidencyCameraPitch;
+        agentBridgeDeps.inputManager = &inputManager;
+        agentBridge.SetDeps(agentBridgeDeps);
+        inputManager.SetInjectedInputEnabled(true);
+    }
     glm::vec3 lastBoundaryTestCameraWorld = cameraPos;
     std::vector<Simulation::BrickCoord> sparseMissFeedbackPending;
     uint32_t sparseMissFeedbackConsumedLastFrame = 0;
@@ -8335,7 +8364,9 @@ int RunSandbox(int argc, char* argv[]) {
             pauseMenu.Hide();
         }
         paused = open;
-        inputManager.SetMouseCaptured(!open);
+        if (!inputManager.IsInjectedInputEnabled()) {
+            inputManager.SetMouseCaptured(!open);
+        }
         spdlog::info("Pause menu {}", open ? "opened" : "closed");
     };
 
@@ -8384,12 +8415,21 @@ int RunSandbox(int argc, char* argv[]) {
     while (running) {
         editTelem.Reset();
         uint64_t currentFrameCounter = SDL_GetPerformanceCounter();
-        float dt = static_cast<float>(
+        dt = static_cast<float>(
             static_cast<double>(currentFrameCounter - lastFrameCounter) / performanceFrequency);
         lastFrameCounter = currentFrameCounter;
         lastRawFrameMs = dt * 1000.0f;
         smoothedFrameMs = smoothedFrameMs * 0.92f + lastRawFrameMs * 0.08f;
         dt = std::clamp(dt, 1.0f / 240.0f, 1.0f / 30.0f);
+        agentBridge.MainThreadTick();
+        if (agentBridgePauseRequest != 0) {
+            if (agentBridgePauseRequest == 1 && !pauseMenu.IsVisible()) {
+                setPauseMenuOpen(true);
+            } else if (agentBridgePauseRequest == 2 && pauseMenu.IsVisible()) {
+                setPauseMenuOpen(false);
+            }
+            agentBridgePauseRequest = 0;
+        }
         if (pixGpuCaptureNextFrames && frameCount == static_cast<uint64_t>(pixCaptureFrame)) {
             const HRESULT pr = pixGpuCaptureNextFrames(pixCaptureOutPath.c_str(), 1u);
             spdlog::info("PIX_CAPTURE_TRIGGER frame={} hr=0x{:08X}", frameCount, static_cast<uint32_t>(pr));
@@ -9033,7 +9073,7 @@ int RunSandbox(int argc, char* argv[]) {
                     break;
 
                 case SDL_EVENT_KEY_DOWN:
-                    if (event.key.key == SDLK_ESCAPE) {
+                    if (!inputManager.IsInjectedInputEnabled() && event.key.key == SDLK_ESCAPE) {
                         setPauseMenuOpen(!pauseMenu.IsVisible());
                     }
                     break;
@@ -9058,9 +9098,12 @@ int RunSandbox(int argc, char* argv[]) {
 
         if (!running) break;
 
-        // Enable mouse capture on first frame (after window has focus)
+        // Enable mouse capture on first frame (after window has focus). Bridge mode
+        // takes exclusive control and does not capture the operator's mouse.
         if (!mouseInitialized) {
-            inputManager.SetMouseCaptured(true);
+            if (!inputManager.IsInjectedInputEnabled()) {
+                inputManager.SetMouseCaptured(true);
+            }
             mouseInitialized = true;
         }
 
@@ -31917,6 +31960,85 @@ int RunSandbox(int argc, char* argv[]) {
         inputManager.EndFrame();
         perfInputEndMsLastFrame = ticksToMs(SDL_GetPerformanceCounter() - perfPhaseStart);
         perfFrameBodyMsLastFrame = ticksToMs(SDL_GetPerformanceCounter() - currentFrameCounter);
+        if (agentBridge.IsEnabled()) {
+            Tools::AgentFrameTelemetry bt;
+            bt.frame = frameCount;
+            bt.rawMs = lastRawFrameMs;
+            bt.bodyMs = perfFrameBodyMsLastFrame;
+            bt.smoothedFps = smoothedFps;
+            bt.instantFps = instantFps;
+            bt.prepMs = perfFramePrepMs;
+            bt.schedPrepMs = perfSchedulerPrepMs;
+            bt.inputPrepMs = perfInputPrepMs;
+            bt.sparsePrepMs = perfSparsePrepMs;
+            bt.collisionPrepMs = perfCollisionPrepMs;
+            bt.sparseReqPrepMs = perfSparseRequestPrepMs;
+            bt.sparseGenPrepMs = perfSparseGenerationPrepMs;
+            bt.sparseClipmapPrepMs = perfSparseClipmapPrepMs;
+            bt.sparseTrimPrepMs = perfSparseTrimPrepMs;
+            bt.fenceWaitMs = perfFenceWaitMs;
+            bt.chunkMs = perfChunkUpdateMs;
+            bt.physMs = perfPhysicsSubmitMs;
+            bt.brushMs = perfBrushSubmitMs;
+            bt.renderMs = perfRenderSubmitMs;
+            bt.presentMs = perfPresentMs;
+            bt.postGenMs = perfPostGenerationMsLastFrame;
+            bt.inputEndMs = perfInputEndMsLastFrame;
+            bt.postWaitGapMs = perfPostWaitGapMs;
+            bt.prePhysGapMs = perfPrePhysicsGapMs;
+            bt.preRenderGapMs = perfPreRenderGapMs;
+            bt.postRenderGapMs = perfPostRenderGapMs;
+            bt.sparsePostFeedbackMs = perfSparsePostFeedbackMs;
+            bt.sparseCommandBeginMs = perfSparseCommandBeginMs;
+            bt.sparseBeginFrameMs = perfSparseBeginFrameMs;
+            bt.sparseMidSnapshotMs = perfSparseMidSnapshotMs;
+            bt.sparseUploadPlanMs = perfSparseUploadPlanMs;
+            bt.sparseBrickUploadMs = perfSparseBrickUploadMs;
+            bt.sparsePublishMs = perfSparsePublishMs;
+            bt.sparseMidUploadMs = perfSparseMidUploadMs;
+            bt.sparseStatsFlushMs = perfSparseStatsFlushMs;
+            bt.sparseSurfaceExtractMs = perfSparseSurfaceExtractMs;
+            bt.sparseSurfacePlanMs = perfSparseSurfacePlanMs;
+            bt.sparseSurfaceSnapshotMs = perfSparseSurfaceSnapshotMs;
+            bt.sparseSurfaceStageMs = perfSparseSurfaceStageMs;
+            bt.sparseSurfaceEmitMs = perfSparseSurfaceEmitMs;
+            bt.gpuValid = gpuTiming.valid ? 1 : 0;
+            bt.gpuFrameMs = gpuTiming.valid ? gpuTiming.frameMs : 0.0f;
+            bt.gpuUploadMs = gpuTiming.valid ? gpuTiming.sparseUploadMs : 0.0f;
+            bt.gpuPreMs = gpuTiming.valid ? gpuTiming.preRenderMs : 0.0f;
+            bt.gpuSurfaceMs = gpuTiming.valid ? gpuTiming.sparseSurfaceMs : 0.0f;
+            bt.gpuRayMs = gpuTiming.valid ? gpuTiming.raymarchMs : 0.0f;
+            bt.gpuOverlayMs = gpuTiming.valid ? gpuTiming.overlayMs : 0.0f;
+            bt.gpuUiMs = gpuTiming.valid ? gpuTiming.uiAndReadbackMs : 0.0f;
+            bt.camX = cameraPos.x;
+            bt.camY = cameraPos.y;
+            bt.camZ = cameraPos.z;
+            bt.yaw = cameraYaw;
+            bt.pitch = cameraPitch;
+            bt.speed = cameraSpeed;
+            bt.flightMode = flightMode ? 1 : 0;
+            bt.parentHeldPixels = sparseOwnershipLodParentHeldPixelsLastRetire;
+            bt.parentHeldPct = sparseOwnershipLodParentHeldPctLastRetire;
+            bt.missPct = sparseOwnershipMissPctLastRetire;
+            bt.unsafeNearMissPct = sparseOwnershipUnsafeNearMissPctLastRetire;
+            bt.terrainPct = sparseOwnershipTerrainPctLastRetire;
+            bt.voxelTerrainPct = sparseOwnershipVoxelTerrainPctLastRetire;
+            bt.midVoxelShare = sparseOwnershipMidVoxelPixelShareLastRetire;
+            bt.farSvoShare = sparseOwnershipFarSvoPixelShareLastRetire;
+            bt.skyShare = sparseOwnershipSkyPixelShareLastRetire;
+            const char* btFarSvoState =
+                sparseFarField.enabled ? "on" :
+                (farVoxelOctree.IsGpuUploadPending() ? "uploading" :
+                    (farVoxelOctree.IsAsyncPending() ? "loading" : "off"));
+            agentBridge.RecordFrame(
+                bt,
+                worldInputEnabled,
+                sparseStartupPublicRenderHeldThisFrame,
+                paused,
+                sparseVoxelWorldReady,
+                sparseFarField.enabled,
+                btFarSvoState);
+        }
         // CLEAN PER-FRAME DIP MEASUREMENT (VENPOD_FRAMETIME_LOG=1): one tiny line/frame with the
         // same-frame body time (the real frame work; excludes the after-body logging) + the
         // frame-to-frame raw delta. Lets dips be measured at PRODUCTION log interval without the
@@ -32403,6 +32525,8 @@ int RunSandbox(int argc, char* argv[]) {
             fullPass ? 1 : 0, fc.checks, fc.mismatched, fc.overflowHits,
             fc.deviceRemovals, fc.maxVisibleMissing);
     }
+
+    agentBridge.Shutdown();
 
     if (runRecorder.IsRecord()) {
         runRecorder.Shutdown();

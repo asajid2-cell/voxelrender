@@ -109,6 +109,9 @@ set(VENPOD_SOURCES
 
     # Utils
     src/Utils/FileUtils.cpp
+
+    # Tools
+    src/Tools/AgentBridge.cpp
 )
 
 set(VENPOD_HEADERS
@@ -182,6 +185,9 @@ set(VENPOD_HEADERS
     # Utils
     src/Utils/Result.h
     src/Utils/FileUtils.h
+
+    # Tools
+    src/Tools/AgentBridge.h
     src/Utils/MortonCode.h
     src/Utils/BitPacking.h
 )
@@ -238,6 +244,7 @@ target_link_libraries(VENPOD PRIVATE
     gdi32.lib
     dbghelp.lib  # in-process sampling profiler (StackWalk/SymFromAddr)
     winmm.lib    # timeBeginPeriod for tight (~1ms) sampling cadence
+    ws2_32.lib   # agent bridge localhost control socket
 )
 
 # =============================================================================

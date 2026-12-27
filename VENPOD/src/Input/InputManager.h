@@ -89,6 +89,14 @@ public:
     // Get mouse ray in normalized device coordinates (-1 to 1)
     glm::vec2 GetMouseNDC() const;
 
+    // Agent bridge injected input. When enabled, physical mouse/keyboard events are
+    // ignored and the injected key/mouse state below drives the game instead.
+    void SetInjectedInputEnabled(bool enabled);
+    bool IsInjectedInputEnabled() const { return m_injectedInputEnabled; }
+    void SetInjectedKey(SDL_Keycode key, bool down);
+    void ClearInjectedKeys();
+    void SetInjectedMouseDelta(const glm::vec2& delta) { m_injectedMouseDelta = delta; }
+
 private:
     void UpdateKeyMappings();
     SDL_Keycode GetKeyForAction(KeyAction action) const;
@@ -115,6 +123,12 @@ private:
     // Track key states
     std::array<bool, 512> m_keysJustPressed{};  // True only on the frame the key was pressed
     std::array<bool, 512> m_keysDown{};         // True while key is held down
+
+    // Injected (agent bridge) input state
+    bool m_injectedInputEnabled = false;
+    std::array<bool, 512> m_injectedKeysDown{};
+    std::array<bool, 512> m_injectedKeysJustPressed{};
+    glm::vec2 m_injectedMouseDelta{0.0f};
 
     // Key mappings
     std::array<SDL_Keycode, static_cast<size_t>(KeyAction::Count)> m_keyMappings{};
