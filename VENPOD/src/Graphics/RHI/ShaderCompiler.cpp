@@ -1,6 +1,10 @@
 #include "ShaderCompiler.h"
 #include <spdlog/spdlog.h>
 #include <chrono>
+#include <condition_variable>
+#include <memory>
+#include <mutex>
+#include <thread>
 #include <fstream>
 #include <iomanip>
 #include <limits>
@@ -373,6 +377,23 @@ found:
 // ShaderCompiler Implementation
 // =============================================================================
 
+namespace {
+
+ShaderCompileBeginCallback g_shaderCompileBeginCallback = nullptr;
+ShaderCompileEndCallback g_shaderCompileEndCallback = nullptr;
+ShaderCompilePumpCallback g_shaderCompilePumpCallback = nullptr;
+
+} // namespace
+
+void SetShaderCompileProgressCallbacks(
+    ShaderCompileBeginCallback begin,
+    ShaderCompileEndCallback end,
+    ShaderCompilePumpCallback pump) {
+    g_shaderCompileBeginCallback = begin;
+    g_shaderCompileEndCallback = end;
+    g_shaderCompilePumpCallback = pump;
+}
+
 Result<void> ShaderCompiler::Initialize() {
     // Create DXC utils
     HRESULT hr = DxcCreateInstance(CLSID_DxcUtils, IID_PPV_ARGS(&m_utils));
@@ -471,18 +492,90 @@ Result<CompiledShader> ShaderCompiler::CompileFromFile(
     }
 
     const auto compileStart = std::chrono::steady_clock::now();
+    const std::string fileLabel = filePath.filename().string();
+    const std::string targetLabel = NarrowAscii(options.target);
+    const std::string entryLabel = NarrowAscii(options.entryPoint);
     spdlog::info(
         "Shader cache miss: compiling {} target={} entry={} cache={}",
-        filePath.filename().string(),
-        NarrowAscii(options.target),
-        NarrowAscii(options.entryPoint),
+        fileLabel,
+        targetLabel,
+        entryLabel,
         cachePath.string());
-    auto compiled = CompileInternal(
-        contents.data(),
-        contents.size(),
-        filePath.filename().wstring(),
-        optionsWithBasePath
-    );
+    if (g_shaderCompileBeginCallback) {
+        g_shaderCompileBeginCallback(
+            fileLabel.c_str(), targetLabel.c_str(), entryLabel.c_str());
+    }
+
+    Result<CompiledShader> compiled = Result<CompiledShader>::Ok(CompiledShader{});
+    if (g_shaderCompilePumpCallback != nullptr) {
+        // Slow runtime compiles run on a worker thread while the host's pump
+        // callback keeps its window (and the startup progress UI) responsive.
+        struct AsyncCompileState {
+            std::mutex mutex;
+            std::condition_variable doneCondition;
+            bool done = false;
+            CompiledShader shader;
+        };
+        auto state = std::make_shared<AsyncCompileState>();
+        const std::filesystem::path includePath = m_includePath;
+        const std::wstring sourceName = filePath.filename().wstring();
+        std::thread worker([&contents, &optionsWithBasePath, &sourceName, includePath, state]() {
+            // The main-thread DXC objects live in the main thread's COM
+            // apartment; give the worker its own instances.
+            const HRESULT comResult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            ComPtr<IDxcUtils> workerUtils;
+            ComPtr<IDxcCompiler3> workerCompiler;
+            HRESULT hr = DxcCreateInstance(CLSID_DxcUtils, IID_PPV_ARGS(&workerUtils));
+            if (SUCCEEDED(hr)) {
+                hr = DxcCreateInstance(CLSID_DxcCompiler, IID_PPV_ARGS(&workerCompiler));
+            }
+            CompiledShader workerResult;
+            if (FAILED(hr)) {
+                workerResult.errors = "Failed to create DXC instances on shader compile worker thread";
+            } else {
+                auto result = CompileWithDxc(
+                    workerUtils.Get(),
+                    workerCompiler.Get(),
+                    includePath,
+                    contents.data(),
+                    contents.size(),
+                    sourceName,
+                    optionsWithBasePath);
+                if (result.IsOk()) {
+                    workerResult = std::move(result.value());
+                } else {
+                    workerResult.errors = result.error();
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lock(state->mutex);
+                state->shader = std::move(workerResult);
+                state->done = true;
+            }
+            state->doneCondition.notify_all();
+            if (SUCCEEDED(comResult)) {
+                CoUninitialize();
+            }
+        });
+        {
+            std::unique_lock<std::mutex> lock(state->mutex);
+            while (!state->done) {
+                lock.unlock();
+                g_shaderCompilePumpCallback();
+                lock.lock();
+                state->doneCondition.wait_for(lock, std::chrono::milliseconds(16));
+            }
+        }
+        worker.join();
+        compiled = Result<CompiledShader>::Ok(std::move(state->shader));
+    } else {
+        compiled = CompileInternal(
+            contents.data(),
+            contents.size(),
+            filePath.filename().wstring(),
+            optionsWithBasePath
+        );
+    }
     const auto compileEnd = std::chrono::steady_clock::now();
     const double compileSeconds =
         std::chrono::duration<double>(compileEnd - compileStart).count();
@@ -498,6 +591,12 @@ Result<CompiledShader> ShaderCompiler::CompileFromFile(
             "Shader compile failed: {} seconds={:.2f}",
             filePath.filename().string(),
             compileSeconds);
+    }
+    if (g_shaderCompileEndCallback) {
+        g_shaderCompileEndCallback(
+            fileLabel.c_str(),
+            compileSeconds,
+            compiled.IsOk() && compiled.value().IsValid());
     }
     return compiled;
 }
@@ -521,9 +620,28 @@ Result<CompiledShader> ShaderCompiler::CompileInternal(
     const std::wstring& sourceName,
     const ShaderCompileOptions& options)
 {
+    return CompileWithDxc(
+        m_utils.Get(),
+        m_compiler.Get(),
+        m_includePath,
+        sourceData,
+        sourceSize,
+        sourceName,
+        options);
+}
+
+Result<CompiledShader> ShaderCompiler::CompileWithDxc(
+    IDxcUtils* utils,
+    IDxcCompiler3* compiler,
+    const std::filesystem::path& includePath,
+    const void* sourceData,
+    size_t sourceSize,
+    const std::wstring& sourceName,
+    const ShaderCompileOptions& options)
+{
     CompiledShader result;
 
-    if (!m_compiler || !m_utils) {
+    if (!compiler || !utils) {
         result.errors = "Shader compiler not initialized";
         return Result<CompiledShader>::Ok(std::move(result));
     }
@@ -534,7 +652,7 @@ Result<CompiledShader> ShaderCompiler::CompileInternal(
 
     // Create source blob
     ComPtr<IDxcBlobEncoding> sourceBlob;
-    HRESULT hr = m_utils->CreateBlob(
+    HRESULT hr = utils->CreateBlob(
         sourceData,
         static_cast<UINT32>(sourceSize),
         CP_UTF8,
@@ -589,16 +707,16 @@ Result<CompiledShader> ShaderCompiler::CompileInternal(
         includeArgs.push_back(L"-I");
         includeArgs.push_back(path);
     }
-    if (!m_includePath.empty()) {
+    if (!includePath.empty()) {
         includeArgs.push_back(L"-I");
-        includeArgs.push_back(m_includePath.wstring());
+        includeArgs.push_back(includePath.wstring());
     }
     for (const auto& arg : includeArgs) {
         arguments.push_back(arg.c_str());
     }
 
     // Create include handler
-    DxcIncludeHandler* includeHandler = new DxcIncludeHandler(m_utils.Get(), m_includePath);
+    DxcIncludeHandler* includeHandler = new DxcIncludeHandler(utils, includePath);
     for (const auto& path : options.includePaths) {
         includeHandler->AddIncludePath(path);
     }
@@ -610,7 +728,7 @@ Result<CompiledShader> ShaderCompiler::CompileInternal(
     sourceBuffer.Encoding = CP_UTF8;
 
     ComPtr<IDxcResult> compileResult;
-    hr = m_compiler->Compile(
+    hr = compiler->Compile(
         &sourceBuffer,
         arguments.data(),
         static_cast<UINT32>(arguments.size()),

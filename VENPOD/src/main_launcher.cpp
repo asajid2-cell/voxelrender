@@ -4,6 +4,7 @@
 // =============================================================================
 
 #include "Core/Window.h"
+#include "Core/StartupProgress.h"
 #include "Graphics/RHI/DX12Device.h"
 #include "Graphics/RHI/DX12CommandQueue.h"
 #include "Graphics/BackbufferCapture.h"
@@ -46,6 +47,7 @@
 #include <memory>
 #include <filesystem>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <cstdint>
 #include <iostream>
@@ -70,6 +72,41 @@
 
 using namespace VENPOD;
 using namespace VENPOD::Graphics;
+
+// -----------------------------------------------------------------------------
+// Startup progress feedback (startup window + runtime shader compile hooks)
+// -----------------------------------------------------------------------------
+static StartupProgress* g_startupProgress = nullptr;
+
+static void OnStartupShaderCompileBegin(const char* file, const char* target, const char* entry) {
+    if (g_startupProgress) {
+        g_startupProgress->SetCompilingShader(
+            file ? file : "",
+            target ? target : "",
+            entry ? entry : "");
+    }
+}
+
+static void OnStartupShaderCompileEnd(const char* file, double seconds, bool success) {
+    if (!g_startupProgress) {
+        return;
+    }
+    char line[512];
+    std::snprintf(
+        line,
+        sizeof(line),
+        "%s shader %s (%.1f s)",
+        success ? "Compiled" : "FAILED to compile",
+        file ? file : "",
+        seconds);
+    g_startupProgress->SetStatus(line);
+}
+
+static void PumpStartupProgress() {
+    if (g_startupProgress) {
+        g_startupProgress->Pump();
+    }
+}
 
 // Frame synchronization
 static constexpr uint32_t kFrameCount = Window::BUFFER_COUNT;
@@ -2209,15 +2246,10 @@ int RunSandbox(int argc, char* argv[]) {
             spdlog::thread_pool(),
             spdlog::async_overflow_policy::block);
         spdlog::set_default_logger(fileLogger);
-        // Evidence liveness runs need the last completed stage to survive a
-        // forced process-tree termination. The async worker performs the flush,
-        // so this does not turn file I/O into a frame-thread operation.
-        const bool flushRuntimeInfo =
-            ReadUIntEnv("VENPOD_RUNTIME_LOG_FLUSH_INFO", 0u) != 0u;
-        spdlog::flush_on(
-            flushRuntimeInfo
-                ? spdlog::level::info
-                : spdlog::level::warn);
+        // Startup logs are flushed line-by-line so a slow or stalled
+        // initialization is visible in the runtime log. The level drops back
+        // to the normal policy when the main loop starts.
+        spdlog::flush_on(spdlog::level::info);
         spdlog::info("  Log path: {}", logPath.string());
     }
 
@@ -2302,6 +2334,22 @@ int RunSandbox(int argc, char* argv[]) {
         }
     }
 
+    // Startup progress window: the engine initializes (and may compile shaders
+    // from scratch on a cold cache) before the main loop exists. Keep the user
+    // informed and the window responsive while that runs.
+    StartupProgress startupProgress;
+    startupProgress.Show("VENPOD");
+    startupProgress.SetStatus("Initializing DirectX 12 device...");
+    g_startupProgress = &startupProgress;
+    // Clears the global hooks before the progress window dies on any early return.
+    struct StartupProgressLifetimeGuard {
+        ~StartupProgressLifetimeGuard() {
+            SetShaderCompileProgressCallbacks(nullptr, nullptr, nullptr);
+            g_startupProgress = nullptr;
+        }
+    } startupProgressLifetimeGuard;
+    (void)startupProgressLifetimeGuard;
+
     // Initialize DX12 Device
     auto device = std::make_unique<DX12Device>();
     DeviceConfig deviceConfig;
@@ -2311,6 +2359,8 @@ int RunSandbox(int argc, char* argv[]) {
     auto deviceResult = device->Initialize(deviceConfig);
     if (deviceResult.IsErr()) {
         spdlog::critical("Failed to initialize DX12 device: {}", deviceResult.Error());
+        startupProgress.ShowError("Failed to initialize DX12 device: " + deviceResult.Error());
+        g_startupProgress = nullptr;
         return 1;
     }
 
@@ -2319,8 +2369,12 @@ int RunSandbox(int argc, char* argv[]) {
     auto queueResult = commandQueue->Initialize(device->GetDevice(), D3D12_COMMAND_LIST_TYPE_DIRECT);
     if (queueResult.IsErr()) {
         spdlog::critical("Failed to initialize command queue: {}", queueResult.Error());
+        startupProgress.ShowError("Failed to initialize command queue: " + queueResult.Error());
+        g_startupProgress = nullptr;
         return 1;
     }
+
+    startupProgress.SetStatus("Creating window...");
 
     // =============================================================================
     // Continue with normal initialization
@@ -2612,14 +2666,20 @@ int RunSandbox(int argc, char* argv[]) {
     auto windowResult = window->Initialize(windowConfig, device.get());
     if (windowResult.IsErr()) {
         spdlog::critical("Failed to initialize window: {}", windowResult.Error());
+        startupProgress.ShowError("Failed to initialize window: " + windowResult.Error());
+        g_startupProgress = nullptr;
         return 1;
     }
 
     auto swapChainResult = window->InitializeSwapChain(device.get(), commandQueue.get());
     if (swapChainResult.IsErr()) {
         spdlog::critical("Failed to initialize swap chain: {}", swapChainResult.Error());
+        startupProgress.ShowError("Failed to initialize swap chain: " + swapChainResult.Error());
+        g_startupProgress = nullptr;
         return 1;
     }
+
+    startupProgress.SetStatus("Preparing renderer (compiling shaders if the cache is cold)...");
 
     // Initialize Renderer
     auto renderer = std::make_unique<Renderer>();
@@ -2713,11 +2773,20 @@ int RunSandbox(int argc, char* argv[]) {
     spdlog::info("Shader path: {}", shaderPath.string());
     rendererConfig.shaderPath = shaderPath;
 
+    SetShaderCompileProgressCallbacks(
+        &OnStartupShaderCompileBegin,
+        &OnStartupShaderCompileEnd,
+        &PumpStartupProgress);
+
     auto rendererResult = renderer->Initialize(*device, *commandQueue, *window, rendererConfig);
     if (!rendererResult) {
         spdlog::critical("Failed to initialize renderer: {}", rendererResult.error());
+        startupProgress.ShowError("Failed to initialize renderer: " + rendererResult.error());
+        g_startupProgress = nullptr;
         return 1;
     }
+
+    startupProgress.SetStatus("Initializing terrain systems...");
 
     SparseVoxelGpuResources sparseGpuResources;
     SparseSurfaceGpuResources sparseSurfaceGpuResources;
@@ -5978,6 +6047,7 @@ int RunSandbox(int argc, char* argv[]) {
         return 1;
     }
 
+    startupProgress.SetStatus("Initializing voxel world...");
     auto voxelResult = voxelWorld->Initialize(
         device->GetDevice(),
         initCommandList.Get(),
@@ -6004,6 +6074,7 @@ int RunSandbox(int argc, char* argv[]) {
     }
 
     // Initialize PhysicsDispatcher
+    startupProgress.SetStatus("Initializing physics...");
     auto physicsDispatcher = std::make_unique<Simulation::PhysicsDispatcher>();
     Simulation::PhysicsDispatcherConfig physicsDispatcherConfig;
     physicsDispatcherConfig.enableSparseRaycastPipeline = enableSparseGpuRaycast;
@@ -6185,6 +6256,7 @@ int RunSandbox(int argc, char* argv[]) {
     // =============================================================================
     // Initialize ImGui UI
     // =============================================================================
+    startupProgress.SetStatus("Preparing interface...");
     UI::ImGuiBackend imguiBackend;
     if (!imguiBackend.Initialize(
         window->GetSDLWindow(),
@@ -6206,6 +6278,13 @@ int RunSandbox(int argc, char* argv[]) {
     UI::PauseMenu pauseMenu;
     pauseMenu.Initialize();
 
+    SetShaderCompileProgressCallbacks(nullptr, nullptr, nullptr);
+    g_startupProgress = nullptr;
+    startupProgress.Close();
+    spdlog::flush_on(
+        ReadUIntEnv("VENPOD_RUNTIME_LOG_FLUSH_INFO", 0u) != 0u
+            ? spdlog::level::info
+            : spdlog::level::warn);
     spdlog::info("Initialization complete. Entering main loop...");
     spdlog::info("Controls: P=Pause/Menu, ESC=Pause/Menu, WASD=Move, Mouse=Look, Space=Jump/Fly, Double-Space=Toggle Flight, V=Perspective, LMB=Paint, RMB=Erase");
 

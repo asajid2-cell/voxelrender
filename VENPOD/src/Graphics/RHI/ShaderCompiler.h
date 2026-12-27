@@ -40,6 +40,20 @@ struct CompiledShader {
     bool IsValid() const { return success && !bytecode.empty(); }
 };
 
+// Optional host hooks for surfacing slow runtime shader compilation.
+// begin(file, target, entry) fires before a cache-miss starts compiling;
+// end(file, seconds, success) fires when it finishes; pump() is called
+// repeatedly on the calling thread while DXC runs so the host can keep a
+// window responsive. Pass null callbacks to clear.
+using ShaderCompileBeginCallback = void (*)(const char* file, const char* target, const char* entry);
+using ShaderCompileEndCallback = void (*)(const char* file, double seconds, bool success);
+using ShaderCompilePumpCallback = void (*)();
+
+void SetShaderCompileProgressCallbacks(
+    ShaderCompileBeginCallback begin,
+    ShaderCompileEndCallback end,
+    ShaderCompilePumpCallback pump);
+
 // Shader compiler using DirectX Shader Compiler (DXC)
 class ShaderCompiler {
 public:
@@ -96,6 +110,18 @@ private:
     std::filesystem::path m_includePath;
 
     Result<CompiledShader> CompileInternal(
+        const void* sourceData,
+        size_t sourceSize,
+        const std::wstring& sourceName,
+        const ShaderCompileOptions& options
+    );
+
+    // Compile with explicit DXC objects. Used by CompileInternal (main-thread
+    // DXC instances) and by the async compile path (worker-thread instances).
+    static Result<CompiledShader> CompileWithDxc(
+        IDxcUtils* utils,
+        IDxcCompiler3* compiler,
+        const std::filesystem::path& includePath,
         const void* sourceData,
         size_t sourceSize,
         const std::wstring& sourceName,

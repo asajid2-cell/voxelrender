@@ -45,6 +45,7 @@ set(VENPOD_SOURCES
     src/Core/Window.cpp
     src/Core/Timer.cpp
     src/Core/ServiceLocator.cpp
+    src/Core/StartupProgress.cpp
 
     # Graphics/RHI
     src/Graphics/RHI/DX12Device.cpp
@@ -118,6 +119,7 @@ set(VENPOD_HEADERS
     src/Core/Window.h
     src/Core/Timer.h
     src/Core/ServiceLocator.h
+    src/Core/StartupProgress.h
 
     # Graphics/RHI
     src/Graphics/RHI/DX12Device.h
