@@ -707,6 +707,7 @@ struct MidMeshEditXzBox {
 class SparseClipmapTileCache {
 public:
     ~SparseClipmapTileCache();
+    void ShutdownWorkers();
 
     bool Initialize(const SparseClipmapConfig& config);
     void UpdateInterest(

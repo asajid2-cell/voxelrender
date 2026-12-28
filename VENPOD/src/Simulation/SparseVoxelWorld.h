@@ -448,6 +448,7 @@ class SparseVoxelWorld {
 public:
     SparseVoxelWorld() = default;
     ~SparseVoxelWorld();
+    void ShutdownWorkers();
     SparseVoxelWorld(const SparseVoxelWorld&) = delete;
     SparseVoxelWorld& operator=(const SparseVoxelWorld&) = delete;
 
