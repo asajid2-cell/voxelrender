@@ -8,6 +8,7 @@ param(
     [switch]$Clean,
     [switch]$NoBuild,
     [switch]$Diagnostics,
+    [switch]$RuntimeLog,
     [switch]$BoundaryTest,
     [switch]$InfinitePhysics,
     [switch]$DisablePhysics,
@@ -433,7 +434,11 @@ try {
     }
 
     if ($Diagnostics) { $env:VENPOD_DIAGNOSTICS = "1" }
-    $env:VENPOD_LOG_FILE = "1"
+    if ($Diagnostics -or $RuntimeLog) {
+        $env:VENPOD_LOG_FILE = "1"
+    } else {
+        $env:VENPOD_LOG_FILE = "0"
+    }
     if ($BoundaryTest) { $env:VENPOD_BOUNDARY_TEST = "1" }
     if ($InfinitePhysics) { $env:VENPOD_ENABLE_INFINITE_PHYSICS = "1" }
     if ($DisablePhysics) { $env:VENPOD_DISABLE_PHYSICS = "1" }

@@ -2058,7 +2058,10 @@ int RunSandbox(int argc, char* argv[]) {
     const bool freezeCameraForRaymarchAudit =
         ReadUIntEnv("VENPOD_RAYMARCH_FIXED_CAMERA", 0u) != 0u;
     const char* runtimeLogPathEnv = std::getenv("VENPOD_LOG_FILE");
-    const bool enableRuntimeLog = enableDiagnostics || runtimeLogPathEnv != nullptr;
+    const bool runtimeLogEnvEnabled =
+        runtimeLogPathEnv != nullptr &&
+        std::string(runtimeLogPathEnv) != "0";
+    const bool enableRuntimeLog = enableDiagnostics || runtimeLogEnvEnabled;
     const bool enableD3DDebug = std::getenv("VENPOD_D3D_DEBUG") != nullptr;
     const bool enableD3DGpuValidation =
         enableD3DDebug &&
@@ -5084,7 +5087,7 @@ int RunSandbox(int argc, char* argv[]) {
     const bool debugMidMeshNeighborStitch =
         ReadUIntEnv(
             "VENPOD_DEBUG_MIDMESH_NEIGHBOR_STITCH",
-            1u) != 0u;
+            0u) != 0u;
     const bool debugMidMeshPublicationContract =
         debugMidMeshNeighborStitch ||
         ReadUIntEnv(

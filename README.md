@@ -36,6 +36,8 @@ exe) the first time a shader variant is needed:
   runs on a worker thread so the window stays responsive and message-pumped.
   The runtime log (`build/bin/venpod_runtime.log`) is flushed line by line
   during startup, then returns to the normal flush policy at the main loop.
+  It is off by default in `rebrun.ps1` because per-frame logging costs frame
+  time; pass `-RuntimeLog` (or `-Diagnostics`) to enable it.
 - Startup order: DX12 device -> window + swap chain -> renderer init (shader
   compilation happens here, before the first frame) -> terrain systems ->
   voxel world -> physics -> UI -> main loop. A failed init step shows a modal
