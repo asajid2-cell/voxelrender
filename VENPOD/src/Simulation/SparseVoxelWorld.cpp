@@ -912,6 +912,12 @@ SparseVoxelWorld::~SparseVoxelWorld() {
     StopAsyncSurfaceExtractionWorker();
 }
 
+void SparseVoxelWorld::ShutdownWorkers() {
+    StopPersistentExactGenerationWorkers();
+    StopAsyncExactGenerationWorker();
+    StopAsyncSurfaceExtractionWorker();
+}
+
 bool SparseVoxelWorld::Initialize(const SparseVoxelWorldConfig& config) {
     StopPersistentExactGenerationWorkers();
     StopAsyncExactGenerationWorker();

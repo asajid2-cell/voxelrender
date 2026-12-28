@@ -33,6 +33,7 @@
 #include "Input/BrushController.h"
 #include "Tools/RunRecorder.h"
 #include "Tools/AgentBridge.h"
+#include "Tools/EffectiveFlags.h"
 #include "Tools/SamplingProfiler.h"
 #include "UI/ImGuiBackend.h"
 #include "UI/MaterialPalette.h"
@@ -1959,85 +1960,19 @@ static std::filesystem::path ResolveSandboxUserPath(const char* pathValue) {
 }
 
 static uint32_t ReadUIntEnv(const char* name, uint32_t fallbackValue) {
-    const char* value = std::getenv(name);
-    if (!value || value[0] == '\0') {
-        return fallbackValue;
-    }
-
-    char* end = nullptr;
-    errno = 0;
-    const unsigned long parsed = std::strtoul(value, &end, 10);
-    if (end == value || errno == ERANGE || parsed > UINT32_MAX) {
-        return fallbackValue;
-    }
-    while (*end != '\0') {
-        if (!std::isspace(static_cast<unsigned char>(*end))) {
-            return fallbackValue;
-        }
-        ++end;
-    }
-    if (value[0] == '-') {
-        return fallbackValue;
-    }
-    return static_cast<uint32_t>(parsed);
+    return Tools::EffectiveFlags::Instance().ReadUInt(name, fallbackValue);
 }
 
 static int32_t ReadIntEnv(const char* name, int32_t fallbackValue) {
-    const char* value = std::getenv(name);
-    if (!value || value[0] == '\0') {
-        return fallbackValue;
-    }
-
-    char* end = nullptr;
-    errno = 0;
-    const long parsed = std::strtol(value, &end, 10);
-    if (end == value || errno == ERANGE ||
-        parsed < static_cast<long>(INT32_MIN) ||
-        parsed > static_cast<long>(INT32_MAX)) {
-        return fallbackValue;
-    }
-    while (*end != '\0') {
-        if (!std::isspace(static_cast<unsigned char>(*end))) {
-            return fallbackValue;
-        }
-        ++end;
-    }
-    return static_cast<int32_t>(parsed);
+    return Tools::EffectiveFlags::Instance().ReadInt(name, fallbackValue);
 }
 
 static float ReadFloatEnv(const char* name, float fallbackValue) {
-    const char* value = std::getenv(name);
-    if (!value || value[0] == '\0') {
-        return fallbackValue;
-    }
-
-    char* end = nullptr;
-    errno = 0;
-    const float parsed = std::strtof(value, &end);
-    if (end == value || errno == ERANGE || !std::isfinite(parsed)) {
-        return fallbackValue;
-    }
-    while (*end != '\0') {
-        if (!std::isspace(static_cast<unsigned char>(*end))) {
-            return fallbackValue;
-        }
-        ++end;
-    }
-    return parsed;
+    return Tools::EffectiveFlags::Instance().ReadFloat(name, fallbackValue);
 }
 
 static std::string ReadLowerEnvString(const char* name, const char* fallbackValue) {
-    const char* value = std::getenv(name);
-    std::string result =
-        (value && value[0] != '\0')
-            ? std::string(value)
-            : std::string(fallbackValue ? fallbackValue : "");
-    std::transform(
-        result.begin(),
-        result.end(),
-        result.begin(),
-        [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-    return result;
+    return Tools::EffectiveFlags::Instance().ReadLowerString(name, fallbackValue);
 }
 
 
@@ -5936,6 +5871,8 @@ int RunSandbox(int argc, char* argv[]) {
     uint64_t gpuTimestampFrequency = 0;
     GpuTimingStats gpuTiming = {};
     std::array<uint64_t, kFrameCount> gpuTimestampFenceValues = {};
+    std::array<uint64_t, kFrameCount> gpuTimestampFrameIds;
+    gpuTimestampFrameIds.fill(UINT64_MAX);
     {
         HRESULT freqHr = commandQueue->GetCommandQueue()->GetTimestampFrequency(&gpuTimestampFrequency);
         if (FAILED(freqHr) || gpuTimestampFrequency == 0) {
@@ -7236,6 +7173,11 @@ int RunSandbox(int argc, char* argv[]) {
     float perfSparseClipmapInterestMs = 0.0f;
     float perfSparseClipmapBudgetMs = 0.0f;
     float perfSparseClipmapPumpMs = 0.0f;
+    float perfSparseClipmapParentHeldMs = 0.0f;
+    float perfSparseClipmapViewProbeMs = 0.0f;
+    float perfSparseClipmapOtherMs = 0.0f;
+    uint8_t perfSparseClipmapParentHeldRan = 0u;
+    uint8_t perfSparseClipmapViewProbeRan = 0u;
     float perfSparseTrimPrepMs = 0.0f;
     float perfCollisionPrepMs = 0.0f;
     float perfFenceWaitMs = 0.0f;
@@ -7282,6 +7224,9 @@ int RunSandbox(int argc, char* argv[]) {
     float perfPrePhysGroundScanMs = 0.0f;  // DIAG: FindCollisionSupportBelow time (prePhys gap)
     float perfPreRenderGapMs = 0.0f;
     float perfPostRenderGapMs = 0.0f;
+    float perfPostRenderUiMs = 0.0f;
+    float perfPostRenderRenderMs = 0.0f;
+    float perfPostRenderOtherMs = 0.0f;
     // UNTRACKED-DIVE instrumentation: fine-grained scoped timers around the
     // genuinely un-bracketed slivers that fall between named phases / inside the
     // four gap timers, so the "untracked 15-52ms" can be attributed.
@@ -7363,7 +7308,19 @@ int RunSandbox(int argc, char* argv[]) {
         agentBridgeDeps.lastSparseResidencyCameraYaw = &lastSparseResidencyCameraYaw;
         agentBridgeDeps.lastSparseResidencyCameraPitch = &lastSparseResidencyCameraPitch;
         agentBridgeDeps.inputManager = &inputManager;
+        agentBridgeDeps.gpuContext = device.get();
+        agentBridgeDeps.fenceContext = commandQueue.get();
+        agentBridgeDeps.deviceRemovedReason = [](void* ctx) -> uint32_t {
+            auto* d = static_cast<Graphics::DX12Device*>(ctx);
+            ID3D12Device* raw = d ? d->GetDevice() : nullptr;
+            return raw ? static_cast<uint32_t>(raw->GetDeviceRemovedReason()) : 0u;
+        };
+        agentBridgeDeps.fenceCompleted = [](void* ctx) -> uint64_t {
+            auto* q = static_cast<Graphics::DX12CommandQueue*>(ctx);
+            return q ? q->GetLastCompletedFenceValue() : 0ull;
+        };
         agentBridge.SetDeps(agentBridgeDeps);
+        agentBridge.SetShaderGuardRoot(shaderPath.string());
         inputManager.SetInjectedInputEnabled(true);
     }
     glm::vec3 lastBoundaryTestCameraWorld = cameraPos;
@@ -8424,6 +8381,11 @@ int RunSandbox(int argc, char* argv[]) {
         lastRawFrameMs = dt * 1000.0f;
         smoothedFrameMs = smoothedFrameMs * 0.92f + lastRawFrameMs * 0.08f;
         dt = std::clamp(dt, 1.0f / 240.0f, 1.0f / 30.0f);
+        agentBridge.WatchdogBeginFrame(frameCount, currentFrameCounter);
+        if (frameCount > 0ull) {
+            agentBridge.PatchFrameInterval(frameCount - 1ull, lastRawFrameMs,
+                std::max(0.0f, lastRawFrameMs - perfFrameBodyMsLastFrame));
+        }
         agentBridge.MainThreadTick();
         if (agentBridgePauseRequest != 0) {
             if (agentBridgePauseRequest == 1 && !pauseMenu.IsVisible()) {
@@ -8525,6 +8487,11 @@ int RunSandbox(int argc, char* argv[]) {
         perfSparseClipmapInterestMs = 0.0f;
         perfSparseClipmapBudgetMs = 0.0f;
         perfSparseClipmapPumpMs = 0.0f;
+        perfSparseClipmapParentHeldMs = 0.0f;
+        perfSparseClipmapViewProbeMs = 0.0f;
+        perfSparseClipmapOtherMs = 0.0f;
+        perfSparseClipmapParentHeldRan = 0u;
+        perfSparseClipmapViewProbeRan = 0u;
         perfSparseTrimPrepMs = 0.0f;
         perfCollisionPrepMs = 0.0f;
         perfFenceWaitMs = 0.0f;
@@ -8575,6 +8542,9 @@ int RunSandbox(int argc, char* argv[]) {
         perfPrePhysicsGapMs = 0.0f;
         perfPreRenderGapMs = 0.0f;
         perfPostRenderGapMs = 0.0f;
+        perfPostRenderUiMs = 0.0f;
+        perfPostRenderRenderMs = 0.0f;
+        perfPostRenderOtherMs = 0.0f;
         perfGpuTimingReadMs = 0.0f;
         perfEndFrameMs = 0.0f;
         perfCmdFinalizeMs = 0.0f;
@@ -14761,6 +14731,7 @@ int RunSandbox(int argc, char* argv[]) {
             perfSparseSectionStart = SDL_GetPerformanceCounter();
             const bool debugFreezeMidCpuRebuildThisFrame =
                 debugFreezeMidCpuRebuild && frameCount >= debugFreezeMidAfterFrame;
+            agentBridge.WatchdogPhase(Tools::kWatchPhaseClipmapPrep);
             if (sparseClipmapTileCacheReady && sparseClipmapPolicy.IsEnabled()) {
                 Simulation::SparseClipmapPolicy sparseClipmapFramePolicy = sparseClipmapPolicy;
                 const bool sparseFarSvoCleanHighAltitude =
@@ -15317,6 +15288,9 @@ int RunSandbox(int argc, char* argv[]) {
                             hasFirstAccepted ? firstAccepted.y : 0,
                             hasFirstAccepted ? firstAccepted.z : 0);
                     }
+                    perfSparseClipmapParentHeldMs =
+                        ticksToMs(SDL_GetPerformanceCounter() - parentHeldFeedbackStart);
+                    perfSparseClipmapParentHeldRan = 1u;
                 }
                 // VIEW COVERAGE REPAIR: march center-screen rays over the CPU
                 // heightfield; any camera-visible terrain brick whose exact
@@ -15337,6 +15311,7 @@ int RunSandbox(int argc, char* argv[]) {
                              "VENPOD_SPARSE_VIEW_COVERAGE_REPAIR_INTERVAL", 10u)))) == 0ull) {
                     const bool voidProbeVerbose =
                         ReadUIntEnv("VENPOD_DEBUG_VOID_PROBE", 0u) != 0u;
+                    const uint64_t viewCoverageProbeStart = SDL_GetPerformanceCounter();
                     const uint32_t viewCoverageMaxRequests = std::max(
                         1u,
                         ReadUIntEnv("VENPOD_SPARSE_VIEW_COVERAGE_REPAIR_MAX_REQUESTS", 48u));
@@ -15502,6 +15477,9 @@ int RunSandbox(int argc, char* argv[]) {
                             static_cast<uint32_t>(s_viewCoverageRequestedFrame.size()),
                             firstBad);
                     }
+                    perfSparseClipmapViewProbeMs =
+                        ticksToMs(SDL_GetPerformanceCounter() - viewCoverageProbeStart);
+                    perfSparseClipmapViewProbeRan = 1u;
                 }
                 sparseMidVoxelRenderFeedbackQueuedLastFrame = 0;
                 sparseMidVoxelRenderFeedbackAcceptedLastFrame = 0;
@@ -16723,6 +16701,11 @@ int RunSandbox(int argc, char* argv[]) {
                     ticksToMs(SDL_GetPerformanceCounter() - sparseClipmapPumpStart);
             }
             perfSparseClipmapPrepMs = ticksToMs(SDL_GetPerformanceCounter() - perfSparseSectionStart);
+            perfSparseClipmapOtherMs = std::max(0.0f, perfSparseClipmapPrepMs -
+                (perfSparseClipmapInterestMs + perfSparseClipmapParentHeldMs +
+                 perfSparseClipmapViewProbeMs + perfSparseClipmapBudgetMs +
+                 perfSparseClipmapPumpMs));
+            agentBridge.WatchdogPhase(Tools::kWatchPhasePrep);
             perfSparseSectionStart = SDL_GetPerformanceCounter();
             const auto& sparseStatsBeforeDistanceTrim = sparseVoxelWorld.GetStats();
             // The distance trim fires whenever residentBricks >= threshold (always true at
@@ -17154,11 +17137,14 @@ int RunSandbox(int argc, char* argv[]) {
 
         // Wait for this frame's previous work to complete
         uint64_t perfPhaseStart = SDL_GetPerformanceCounter();
+        agentBridge.WatchdogPhase(Tools::kWatchPhaseFenceWait);
         if (HANDLE frameLatencyWaitable = window->GetFrameLatencyWaitable()) {
             WaitForSingleObject(frameLatencyWaitable, 1000);
         }
+        agentBridge.WatchdogGpuWait(ctx.fenceValue);
         commandQueue->WaitForFenceValue(ctx.fenceValue);
         perfFenceWaitMs = ticksToMs(SDL_GetPerformanceCounter() - perfPhaseStart);
+        agentBridge.WatchdogPhase(Tools::kWatchPhasePrep);
         renderer->RetireMidMeshNearestOracle(frameIndex);
         renderer->RetireTerrainEvidence(frameIndex);
         sparseMidMeshGpuResources.RetireTopologyReadback(frameIndex);
@@ -17172,13 +17158,30 @@ int RunSandbox(int argc, char* argv[]) {
         if (gpuTimestampReadback && gpuTimestampFrequency != 0) {
             uint64_t perfGpuTimingReadStart = SDL_GetPerformanceCounter();
             const uint64_t timestampFenceValue = gpuTimestampFenceValues[gpuTimestampSlot];
+            const uint64_t gpuSampleSourceFrame = gpuTimestampFrameIds[gpuTimestampSlot];
+            agentBridge.WatchdogPhase(Tools::kWatchPhaseGpuTimingRead);
             if (timestampFenceValue != 0u) {
+                agentBridge.WatchdogGpuWait(timestampFenceValue);
                 commandQueue->WaitForFenceValue(timestampFenceValue);
                 ReadGpuTiming(gpuTimestampReadback.Get(), gpuTimestampFrequency, gpuTimestampSlot, gpuTiming);
             } else {
                 gpuTiming = {};
             }
             perfGpuTimingReadMs = ticksToMs(SDL_GetPerformanceCounter() - perfGpuTimingReadStart);
+            if (gpuSampleSourceFrame != UINT64_MAX && gpuTiming.valid && agentBridge.IsEnabled()) {
+                Tools::AgentGpuSample gs;
+                gs.valid = 1;
+                gs.frameMs = gpuTiming.frameMs;
+                gs.uploadMs = gpuTiming.sparseUploadMs;
+                gs.preMs = gpuTiming.preRenderMs;
+                gs.surfaceMs = gpuTiming.sparseSurfaceMs;
+                gs.rayMs = gpuTiming.raymarchMs;
+                gs.overlayMs = gpuTiming.overlayMs;
+                gs.uiMs = gpuTiming.uiAndReadbackMs;
+                gs.observedAtFrame = frameCount;
+                agentBridge.PatchGpuSample(gpuSampleSourceFrame, gs);
+            }
+            agentBridge.WatchdogPhase(Tools::kWatchPhasePrep);
         }
         uint64_t perfGapStart = SDL_GetPerformanceCounter();
         uint64_t perfSparseStepStart = perfGapStart;
@@ -17732,6 +17735,23 @@ int RunSandbox(int argc, char* argv[]) {
                     ownershipStats.renderOwnerFarHeightMidMissingPixelsLastRetire;
                 sparseOwnershipFarHeightFarPageMissingPixelsLastRetire =
                     ownershipStats.renderOwnerFarHeightFarPageMissingPixelsLastRetire;
+                if (retiredOwnershipThisFrame &&
+                    ownershipStats.renderOwnerFrameLastRetire != 0u) {
+                    Tools::AgentOwnershipSample os;
+                    os.valid = 1;
+                    os.parentHeldPixels = sparseOwnershipLodParentHeldPixelsLastRetire;
+                    os.parentHeldPct = sparseOwnershipLodParentHeldPctLastRetire;
+                    os.missPct = sparseOwnershipMissPctLastRetire;
+                    os.unsafeNearMissPct = sparseOwnershipUnsafeNearMissPctLastRetire;
+                    os.terrainPct = sparseOwnershipTerrainPctLastRetire;
+                    os.voxelTerrainPct = sparseOwnershipVoxelTerrainPctLastRetire;
+                    os.midVoxelShare = sparseOwnershipMidVoxelPixelShareLastRetire;
+                    os.farSvoShare = sparseOwnershipFarSvoPixelShareLastRetire;
+                    os.skyShare = sparseOwnershipSkyPixelShareLastRetire;
+                    os.observedAtFrame = frameCount;
+                    agentBridge.PatchOwnershipSample(
+                        static_cast<uint64_t>(ownershipStats.renderOwnerFrameLastRetire), os);
+                }
                 if (retiredOwnershipThisFrame &&
                     ownershipStats.renderOwnerFarHeightMidSampleStoredLastRetire != 0u) {
                     const uint32_t maxPendingFeedback =
@@ -29951,6 +29971,7 @@ int RunSandbox(int argc, char* argv[]) {
         }
 
         const uint64_t perfLoggingStart = SDL_GetPerformanceCounter();
+        perfPostRenderUiMs = ticksToMs(perfLoggingStart - perfGapStart);
         if (enableRuntimeLog &&
             ((frameCount % static_cast<uint64_t>(perfSummaryLogInterval) == 0) ||
              sparseSurfaceSpikeLog)) {
@@ -31717,6 +31738,7 @@ int RunSandbox(int argc, char* argv[]) {
         // UNTRACKED-DIVE: cost of the per-frame PERF/PERF_SPARSE logging block
         // itself (observer effect; large with VENPOD_PERF_SUMMARY_LOG_INTERVAL=1).
         perfLoggingMs = ticksToMs(SDL_GetPerformanceCounter() - perfLoggingStart);
+        const uint64_t perfPostRenderRenderStart = SDL_GetPerformanceCounter();
 
         if (!hideUiForCapture) {
             ImDrawList* foregroundDrawList = ImGui::GetForegroundDrawList();
@@ -31821,7 +31843,9 @@ int RunSandbox(int argc, char* argv[]) {
         }
 
         // End frame - transitions back buffer to present state
+        agentBridge.WatchdogPhase(Tools::kWatchPhaseEndFrame);
         uint64_t perfEndFrameStart = SDL_GetPerformanceCounter();
+        perfPostRenderRenderMs = ticksToMs(perfEndFrameStart - perfPostRenderRenderStart);
         renderer->EndFrame(commandList.Get(), frameIndex);
         if (traceFrameStages && frameCount < kFrameStageTraceLimit) {
             spdlog::info("FRAME_STAGE {} render-end", frameCount);
@@ -31842,6 +31866,7 @@ int RunSandbox(int argc, char* argv[]) {
         }
 
         // Close and execute command list
+        agentBridge.WatchdogPhase(Tools::kWatchPhaseCmdFinalize);
         uint64_t perfCmdFinalizeStart = SDL_GetPerformanceCounter();
         commandList->Close();
         if (traceFrameStages && frameCount < kFrameStageTraceLimit) {
@@ -31862,6 +31887,7 @@ int RunSandbox(int argc, char* argv[]) {
         //   Frame N: chunks copied to WRITE (buffer 1), physics writes to buffer 1, render reads buffer 0
         //   Swap -> buffer 1 becomes READ, buffer 0 becomes WRITE
         //   Frame N+1: chunks copied to WRITE (now buffer 0), physics writes to buffer 0, render reads buffer 1
+        agentBridge.WatchdogPhase(Tools::kWatchPhaseSwapBuffers);
         uint64_t perfSwapBuffersStart = SDL_GetPerformanceCounter();
         voxelWorld->SwapBuffers();
         perfSwapBuffersMs = ticksToMs(SDL_GetPerformanceCounter() - perfSwapBuffersStart);
@@ -31871,6 +31897,10 @@ int RunSandbox(int argc, char* argv[]) {
 
         // Present
         perfPostRenderGapMs = ticksToMs(SDL_GetPerformanceCounter() - perfGapStart);
+        perfPostRenderOtherMs = std::max(0.0f, perfPostRenderGapMs -
+            (perfPostRenderUiMs + perfLoggingMs + perfPostRenderRenderMs +
+             perfEndFrameMs + perfCmdFinalizeMs + perfSwapBuffersMs));
+        agentBridge.WatchdogPhase(Tools::kWatchPhasePresent);
         perfPhaseStart = SDL_GetPerformanceCounter();
         window->Present();
         perfPresentMs = ticksToMs(SDL_GetPerformanceCounter() - perfPhaseStart);
@@ -31879,10 +31909,12 @@ int RunSandbox(int argc, char* argv[]) {
         }
 
         // Signal fence for this frame
+        agentBridge.WatchdogPhase(Tools::kWatchPhaseSignalFence);
         uint64_t perfSignalGenStart = SDL_GetPerformanceCounter();
         ctx.fenceValue = commandQueue->Signal();
         if (gpuTimestampHeap && gpuTimestampReadback) {
             gpuTimestampFenceValues[gpuTimestampSlot] = ctx.fenceValue;
+            gpuTimestampFrameIds[gpuTimestampSlot] = frameCount;
         }
         if (sparseMidMeshGpuDrawDirectSubmittedThisFrame) {
             sparseMidMeshGpuDrawLastDirectRenderFenceValue = ctx.fenceValue;
@@ -31944,6 +31976,7 @@ int RunSandbox(int argc, char* argv[]) {
         voxelWorld->SetChunkGenerationBudget(trailingGenerationBudget);
         voxelWorld->PumpChunkGeneration(device->GetDevice(), commandQueue->GetCommandQueue());
         perfPostGenerationMsLastFrame = ticksToMs(SDL_GetPerformanceCounter() - perfPhaseStart);
+        agentBridge.WatchdogPhase(Tools::kWatchPhasePostGeneration);
         {
             Simulation::SparseFramePredictionInput predictionInput;
             predictionInput.previousPredictedFrameMs = schedulerPredictedFrameMs;
@@ -31959,10 +31992,12 @@ int RunSandbox(int argc, char* argv[]) {
         }
 
         // End input frame
+        agentBridge.WatchdogPhase(Tools::kWatchPhaseInputEnd);
         perfPhaseStart = SDL_GetPerformanceCounter();
         inputManager.EndFrame();
         perfInputEndMsLastFrame = ticksToMs(SDL_GetPerformanceCounter() - perfPhaseStart);
         perfFrameBodyMsLastFrame = ticksToMs(SDL_GetPerformanceCounter() - currentFrameCounter);
+        agentBridge.WatchdogPhase(Tools::kWatchPhaseMainLoop);
         if (agentBridge.IsEnabled()) {
             Tools::AgentFrameTelemetry bt;
             bt.frame = frameCount;
@@ -32005,14 +32040,45 @@ int RunSandbox(int argc, char* argv[]) {
             bt.sparseSurfaceSnapshotMs = perfSparseSurfaceSnapshotMs;
             bt.sparseSurfaceStageMs = perfSparseSurfaceStageMs;
             bt.sparseSurfaceEmitMs = perfSparseSurfaceEmitMs;
-            bt.gpuValid = gpuTiming.valid ? 1 : 0;
-            bt.gpuFrameMs = gpuTiming.valid ? gpuTiming.frameMs : 0.0f;
-            bt.gpuUploadMs = gpuTiming.valid ? gpuTiming.sparseUploadMs : 0.0f;
-            bt.gpuPreMs = gpuTiming.valid ? gpuTiming.preRenderMs : 0.0f;
-            bt.gpuSurfaceMs = gpuTiming.valid ? gpuTiming.sparseSurfaceMs : 0.0f;
-            bt.gpuRayMs = gpuTiming.valid ? gpuTiming.raymarchMs : 0.0f;
-            bt.gpuOverlayMs = gpuTiming.valid ? gpuTiming.overlayMs : 0.0f;
-            bt.gpuUiMs = gpuTiming.valid ? gpuTiming.uiAndReadbackMs : 0.0f;
+            bt.endFrameMs = perfEndFrameMs;
+            bt.cmdFinalizeMs = perfCmdFinalizeMs;
+            bt.swapBuffersMs = perfSwapBuffersMs;
+            bt.signalGenMs = perfSignalGenMs;
+            bt.postRenderUiMs = perfPostRenderUiMs;
+            bt.postRenderLogMs = perfLoggingMs;
+            bt.postRenderRenderMs = perfPostRenderRenderMs;
+            bt.postRenderOtherMs = perfPostRenderOtherMs;
+            bt.gpuTimingReadMs = perfGpuTimingReadMs;
+            bt.sparseClipmapParentHeldMs = perfSparseClipmapParentHeldMs;
+            bt.sparseClipmapParentHeldRan = perfSparseClipmapParentHeldRan;
+            bt.sparseClipmapViewProbeMs = perfSparseClipmapViewProbeMs;
+            bt.sparseClipmapViewProbeRan = perfSparseClipmapViewProbeRan;
+            bt.sparseClipmapOtherMs = perfSparseClipmapOtherMs;
+            const auto& clipStatsTelemetry = sparseClipmapTileCache.GetStats();
+            bt.clipPumpHeightMs = clipStatsTelemetry.pumpHeightMsLastFrame;
+            bt.clipPumpVoxelMs = clipStatsTelemetry.pumpVoxelMsLastFrame;
+            bt.clipHeightJoinMs = clipStatsTelemetry.heightPumpJoinMsLastFrame;
+            bt.clipHeightWorkerMaxMs = clipStatsTelemetry.heightPumpWorkerMaxMsLastFrame;
+            bt.clipParallelWallMs = clipStatsTelemetry.parallelVoxelPumpWallMsLastFrame;
+            bt.clipParallelBricks = clipStatsTelemetry.parallelVoxelPumpBricksLastFrame;
+            bt.clipParallelWorkers = clipStatsTelemetry.parallelVoxelPumpWorkersLastFrame;
+            bt.clipAsyncPending = clipStatsTelemetry.asyncNoncriticalGenerationPending;
+            bt.clipAsyncApplied = clipStatsTelemetry.asyncNoncriticalGenerationAppliedLastFrame;
+            bt.clipAsyncWorkerMs = clipStatsTelemetry.asyncNoncriticalGenerationWorkerMsLastFrame;
+            const auto& worldStatsTelemetry = sparseVoxelWorld.GetStats();
+            bt.settleGenQueued = worldStatsTelemetry.generationQueuedBricks;
+            bt.settleUploadQueued = worldStatsTelemetry.uploadQueuedBricks;
+            bt.settleSurfaceQueued = worldStatsTelemetry.surfaceExtractionQueuedBricks;
+            bt.settleResidentBricks = worldStatsTelemetry.residentBricks;
+            bt.settleResidentMissingSurface = worldStatsTelemetry.residentRenderableMissingSurfaces;
+            bt.settleAsyncExactPending = worldStatsTelemetry.asyncExactGenerationPending;
+            bt.settleAsyncSurfacePending = worldStatsTelemetry.asyncSurfaceExtractionPending;
+            bt.settleDeferredDownstream = worldStatsTelemetry.deferredGeneratedDownstreamPending;
+            bt.settleMidMissingVoxel = clipStatsTelemetry.missingInterestedVoxelBricks;
+            bt.settleMidQueuedVoxel = clipStatsTelemetry.queuedVoxelBricks;
+            bt.settleMidMissingTiles = clipStatsTelemetry.missingInterestedTiles;
+            bt.settleMidQueuedTiles = clipStatsTelemetry.queuedTiles;
+            bt.settleMidAsyncPending = clipStatsTelemetry.asyncNoncriticalGenerationPending;
             bt.camX = cameraPos.x;
             bt.camY = cameraPos.y;
             bt.camZ = cameraPos.z;
@@ -32020,19 +32086,23 @@ int RunSandbox(int argc, char* argv[]) {
             bt.pitch = cameraPitch;
             bt.speed = cameraSpeed;
             bt.flightMode = flightMode ? 1 : 0;
-            bt.parentHeldPixels = sparseOwnershipLodParentHeldPixelsLastRetire;
-            bt.parentHeldPct = sparseOwnershipLodParentHeldPctLastRetire;
-            bt.missPct = sparseOwnershipMissPctLastRetire;
-            bt.unsafeNearMissPct = sparseOwnershipUnsafeNearMissPctLastRetire;
-            bt.terrainPct = sparseOwnershipTerrainPctLastRetire;
-            bt.voxelTerrainPct = sparseOwnershipVoxelTerrainPctLastRetire;
-            bt.midVoxelShare = sparseOwnershipMidVoxelPixelShareLastRetire;
-            bt.farSvoShare = sparseOwnershipFarSvoPixelShareLastRetire;
-            bt.skyShare = sparseOwnershipSkyPixelShareLastRetire;
             const char* btFarSvoState =
                 sparseFarField.enabled ? "on" :
                 (farVoxelOctree.IsGpuUploadPending() ? "uploading" :
                     (farVoxelOctree.IsAsyncPending() ? "loading" : "off"));
+            const bool farSvoBusy = (btFarSvoState != nullptr) &&
+                (std::strcmp(btFarSvoState, "loading") == 0 ||
+                 std::strcmp(btFarSvoState, "uploading") == 0);
+            const bool settleNow =
+                sparseVoxelWorldReady && worldInputEnabled &&
+                !sparseStartupPublicRenderHeldThisFrame && !paused && !farSvoBusy &&
+                bt.settleGenQueued == 0u && bt.settleUploadQueued == 0u &&
+                bt.settleSurfaceQueued == 0u && bt.settleResidentMissingSurface == 0u &&
+                bt.settleAsyncExactPending == 0u && bt.settleAsyncSurfacePending == 0u &&
+                bt.settleDeferredDownstream == 0u && bt.settleMidMissingVoxel == 0u &&
+                bt.settleMidQueuedVoxel == 0u && bt.settleMidMissingTiles == 0u &&
+                bt.settleMidQueuedTiles == 0u && bt.settleMidAsyncPending == 0u;
+            bt.settled = settleNow ? 1 : 0;
             agentBridge.RecordFrame(
                 bt,
                 worldInputEnabled,
@@ -32426,6 +32496,37 @@ int RunSandbox(int argc, char* argv[]) {
         // }
     }
 
+    const uint64_t exitLoopQpc = SDL_GetPerformanceCounter();
+    const auto ticksToMsExit = [performanceFrequency](uint64_t ticks) {
+        return static_cast<double>(ticks) * 1000.0 / performanceFrequency;
+    };
+    const uint64_t exitReqQpc = agentBridge.ExitRequestedQpc();
+    const uint64_t exitReqFrame = agentBridge.ExitRequestedFrame();
+    agentBridge.WatchdogClear();
+    const uint64_t workerShutdownStart = SDL_GetPerformanceCounter();
+    if (sparseClipmapTileCacheReady) {
+        sparseClipmapTileCache.ShutdownWorkers();
+    }
+    if (sparseVoxelWorldReady) {
+        sparseVoxelWorld.ShutdownWorkers();
+    }
+    const double workerShutdownMs =
+        ticksToMsExit(SDL_GetPerformanceCounter() - workerShutdownStart);
+    uint32_t exitSurfaceWorkersStopped = 0u;
+    uint32_t exitClipmapWorkersStopped = 0u;
+    if (sparseVoxelWorldReady && sparseWorldConfig.asyncSurfaceExtraction) {
+        exitSurfaceWorkersStopped = sparseWorldConfig.asyncSurfaceExtractionMaxWorkers;
+    }
+    if (sparseClipmapTileCacheReady) {
+        if (sparseClipmapConfig.parallelVoxelPumpPersistentWorkers) {
+            exitClipmapWorkersStopped += sparseClipmapConfig.parallelVoxelPumpMaxWorkers;
+        }
+        if (sparseClipmapConfig.asyncNoncriticalGeneration ||
+            sparseClipmapConfig.asyncVisibleCriticalGeneration) {
+            exitClipmapWorkersStopped += 1u;
+        }
+    }
+
     // ===== Phase B1.3f-d: EVERYTHING-ON corpus PROMOTION-PASS report =====
     // Emitted once at process end when the FULL corpus sweep ran. Reports the coverage matrix
     // (distinct tiles per category equality-checked), the multiset-equality result (checked /
@@ -32744,6 +32845,21 @@ int RunSandbox(int argc, char* argv[]) {
         return 15;
     }
 
+    {
+        Tools::AgentExitReport er;
+        er.exitRequestedFrame = exitReqFrame;
+        er.loopExitFrame = frameCount;
+        er.exitCode = 0;
+        er.exitCmdToLoopExitMs = exitReqQpc != 0ull ? ticksToMsExit(exitLoopQpc - exitReqQpc) : 0.0;
+        er.workerShutdownMs = workerShutdownMs;
+        er.teardownMs = ticksToMsExit(SDL_GetPerformanceCounter() - exitLoopQpc);
+        er.totalExitMs = exitReqQpc != 0ull ? ticksToMsExit(SDL_GetPerformanceCounter() - exitReqQpc) : 0.0;
+        er.surfaceWorkersStopped = exitSurfaceWorkersStopped;
+        er.clipmapWorkersStopped = exitClipmapWorkersStopped;
+        er.workersJoined = true;
+        er.note = "graceful loop exit";
+        agentBridge.WriteExitReport(er);
+    }
     spdlog::info("VENPOD shut down cleanly. Total frames: {}", frameCount);
     return 0;
 }

@@ -550,6 +550,11 @@ SparseClipmapTileCache::~SparseClipmapTileCache() {
     StopPersistentVoxelPumpWorkers();
 }
 
+void SparseClipmapTileCache::ShutdownWorkers() {
+    StopAsyncNoncriticalVoxelGenerationWorker();
+    StopPersistentVoxelPumpWorkers();
+}
+
 bool SparseClipmapTileCache::Initialize(const SparseClipmapConfig& config) {
     StopAsyncNoncriticalVoxelGenerationWorker();
     StopPersistentVoxelPumpWorkers();
