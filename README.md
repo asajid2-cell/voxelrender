@@ -5,7 +5,7 @@
 Page and stills: [ahmedsajid.ca/venpod](https://ahmedsajid.ca/venpod/)
 
 ![VENPOD live 1080p DirectX 12 capture showing foreground terraced hills, mid-range LOD clipmap valleys, and distant cliffs with live engine telemetry](docs/media/venpod-horizon.jpg)
-*Live 1080p DirectX 12 capture (quality preset, vsync off): 79 FPS (12.7 ms avg), 3.87M rasterized triangles, 36.4M resident near-exact voxels, and 13,071 mid-clipmap bricks.*
+*Live 1080p DirectX 12 seam-check capture (current build, performance under active remediation; quality preset, vsync off): 79 FPS (12.7 ms avg), 3.87M rasterized triangles, 36.4M resident near-exact voxels, and 13,071 mid-clipmap bricks.*
 
 ## Run it
 
@@ -64,7 +64,7 @@ Keeping an editable, multi-kilometer voxel world interactive on a single GPU req
 
 ## Measured baseline and known limits
 
-Measured on fresh-process 1080p `quality` runs (vsync off, runtime log off, fixed `16.67 ms` dt, 3 repeats):
+Measured on fresh-process 1080p `quality` runs (preset ON, vsync off, runtime log off, fixed `16.6667 ms` dt, settle `180`, 3 repeats):
 
 - Static spawn holds `12.47 ms` p50 / `15.71 ms` p95, and GPU frame time stays `10.9–12.4 ms` (`6.1–7.5 ms` raymarch) across both static and moving scenarios.
 - High-speed flight and rapid yaw remain CPU-bound at `15.3–31.7 ms` p50 (`26.8–61.1 ms` p95) due to surface extraction, staging, and clipmap repair work; structural LOD parent/child handoff and moving-frame 60 fps stabilization are in progress on `venpod-60fps-epic`.
