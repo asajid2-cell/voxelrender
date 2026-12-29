@@ -20,7 +20,10 @@ param(
 $ErrorActionPreference = "Continue"
 Set-Location $PSScriptRoot
 [Environment]::CurrentDirectory = $PSScriptRoot
-$ff = "C:\Users\Ahmed\AppData\Local\Microsoft\WinGet\Packages\Gyan.FFmpeg.Essentials_Microsoft.Winget.Source_8wekyb3d8bbwe\ffmpeg-8.0-essentials_build\bin\ffmpeg.exe"
+$ff = if ($env:FFMPEG_EXE) { $env:FFMPEG_EXE } else { (Get-Command ffmpeg -ErrorAction SilentlyContinue).Source }
+if (-not $Stills -and -not $ff) {
+    throw "ffmpeg not found on PATH (or set `$env:FFMPEG_EXE)."
+}
 
 $cap = Join-Path $PSScriptRoot "build\captures\demo_$Tag"
 if (Test-Path $cap) { Remove-Item -Recurse -Force $cap }

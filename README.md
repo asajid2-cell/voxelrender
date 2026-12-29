@@ -1,105 +1,76 @@
-# VENPOD
+# VENPOD — DirectX 12 sparse voxel engine
 
-A from-scratch DirectX 12 voxel engine: sparse brick streaming, GPU compute terrain generation, a mid-range LOD surface mesh, a far sparse-voxel octree, sparse local physics, and an ImGui overlay.
+**A from-scratch C++ and DirectX 12 voxel engine that streams an infinite, editable terrain world across 16³ sparse bricks, a mid-range LOD clipmap, and a far sparse-voxel octree.**
 
-## Requirements
+Page and stills: [ahmedsajid.ca/venpod](https://ahmedsajid.ca/venpod/)
 
-- Windows 10/11, DirectX 12 GPU
-- Visual Studio 2022 with the C++ desktop workload
-- CMake 3.20+, Ninja, vcpkg, Git, PowerShell
+![VENPOD live 1080p DirectX 12 capture showing foreground terraced hills, mid-range LOD clipmap valleys, and distant cliffs with live engine telemetry](docs/media/venpod-horizon.jpg)
+*Live 1080p DirectX 12 capture (quality preset, vsync off): 79 FPS (12.7 ms avg), 3.87M rasterized triangles, 36.4M resident near-exact voxels, and 13,071 mid-clipmap bricks.*
 
-## Build and run
+## Run it
+
+Requires Windows 10/11, a DirectX 12 GPU, Visual Studio 2022 (C++ desktop workload), CMake 3.20+, Ninja, and vcpkg.
 
 ```powershell
 cd VENPOD
-.\setup.ps1     # one-time: vcpkg deps + configure + build
+.\setup.ps1     # one-time: vcpkg dependencies + CMake/Ninja configure + build
 .\rebrun.ps1    # rebuild and launch the sandbox
 ```
 
-`.\rebrun.ps1` takes build/run switches (see the `param()` block at the top of the script). Use `-Clean` for a clean rebuild. `rebrun.ps1` writes output to `VENPOD\build\bin\VENPOD.exe`.
+`rebrun.ps1` writes `VENPOD\build\bin\VENPOD.exe`. Pass `-Clean` for a fresh build, or `-RuntimeLog` to turn per-frame file logging back on.
 
-## Shaders and startup
+---
 
-C++ is compiled by CMake/Ninja (`setup.ps1`, `build.ps1`, `rebrun.ps1`).
-HLSL shaders are compiled at runtime by DXC (`dxcompiler.dll` next to the
-exe) the first time a shader variant is needed:
+## Views from the engine
 
-- Compiled bytecode is cached in `VENPOD/build/bin/.venpod_shader_cache/`.
-- The cache key hashes the shader source, every `#include`d file, the entry
-  point, target profile, defines and optimization flags.
-- A cache hit loads the `.cso` almost instantly. A cache miss invokes DXC:
-  `PS_Raymarch.hlsl` (324 KB at `-O3`) takes roughly 5 minutes on one core
-  and produces a ~7 MB blob; shaders that `#include PS_Raymarch.hlsl` pay the
-  same cost. Editing a shader or any of its includes invalidates its cache.
-- A small startup progress window is shown while the engine initializes and
-  names the shader currently compiling with a live elapsed clock. Compilation
-  runs on a worker thread so the window stays responsive and message-pumped.
-  The runtime log (`build/bin/venpod_runtime.log`) is flushed line by line
-  during startup, then returns to the normal flush policy at the main loop.
-  It is off by default in `rebrun.ps1` because per-frame logging costs frame
-  time; pass `-RuntimeLog` (or `-Diagnostics`) to enable it.
-- Startup order: DX12 device -> window + swap chain -> renderer init (shader
-  compilation happens here, before the first frame) -> terrain systems ->
-  voxel world -> physics -> UI -> main loop. A failed init step shows a modal
-  error dialog instead of exiting silently.
+| Aerial streaming density | Crater basin and far horizon | Overhead canyon boundary |
+| --- | --- | --- |
+| ![High aerial view over sculpted voxel basins with 93.6M resident voxels and 6.68M raster triangles at 83 FPS](docs/media/venpod-aerial-streaming.jpg) | ![Low ridge and ring-crater terrain looking across to distant mountain spires at 70 FPS](docs/media/venpod-basin-cliffs.jpg) | ![Overhead view of sculpted voxel valleys and tile corners at 125 FPS](docs/media/venpod-overhead-terrain.jpg) |
+| *83 FPS (12.1 ms avg), 6.68M triangles, 93.6M near-exact voxels, 1.00/1.00 coverage.* | *70 FPS (14.2 ms avg), 3.61M triangles, 16,384 resident mid-clipmap bricks.* | *125 FPS (8.0 ms avg), 5.57M triangles, 69.5M resident near-exact voxels.* |
 
-## Agent bridge (optional)
+## Why it is hard
 
-Set `VENPOD_AGENT_BRIDGE=1` (optional `VENPOD_AGENT_PORT`, default `47820`;
-optional `VENPOD_AGENT_TOKEN`) before launching to expose a localhost
-JSON-lines control/telemetry bridge on `127.0.0.1`. While enabled the bridge
-has exclusive input: physical mouse/keyboard events are ignored, mouse capture
-is skipped, and injected keys are released on clear/disconnect. `rebrun_env.ps1`
-strips `VENPOD_*` environment variables, so pass switches as
-`-Env VENPOD_AGENT_BRIDGE=1 -Env VENPOD_VSYNC=0`.
+Keeping an editable, multi-kilometer voxel world interactive on a single GPU requires splitting near detail, mid-range coverage, and far horizon rendering into separate data structures that stay aligned as the camera moves. Near the camera, VENPOD packs 16×16×16 voxel bricks into a 512 MB GPU brick pool indexed by a 131,072-entry hash page table, streaming dirty surfaces through a 16 MB upload ring. From 256 to 9,000 units, a height-and-voxel clipmap generates bricks on GPU compute shaders (`CS_GenerateMidVoxelBricks.hlsl`) and extracts surface geometry without stalling the swap chain. Beyond the clipmap, a sparse-voxel octree and screen-space raymarch pass (`PS_Raymarch.hlsl`) fill the horizon, while an in-process localhost JSON-lines bridge lets automated scripts teleport the camera, inject fixed-dt flight paths, and read per-frame CPU/GPU timings directly from the engine's telemetry ring.
 
-The thin stdio MCP wrapper is `VENPOD/tools/venpod_mcp/venpod_mcp.py` (stdio
-JSON-RPC; tools `venpod_state`, `venpod_camera`, `venpod_input`,
-`venpod_clear_input`, `venpod_run`, `venpod_perf`, `venpod_pause`,
-`venpod_resume`, `venpod_exit`). Raw bridge commands are newline-delimited
-JSON over TCP: `state`, `camera` (`x/y/z/yaw/pitch/flight/speed`, yaw/pitch in
-radians), `input` (`keys/frames/dx/dy`), `clear_input`, `run` (optional
-teleport, wait ready + `settle_frames`, drive `frames` with keys and per-frame
-`mouse_dx/mouse_dy` at fixed `fixed_dt_ms` default 16.6667, returns motion and
-perf stats), `perf` (`last_n` or `since_frame`/`until_frame`), `pause`,
-`resume`, `exit`.
+## What you can do in it
 
-The engine records a per-frame telemetry ring inside the process (frame
-interval, CPU phase breakdown, GPU timings, ownership counters), independent
-of the runtime log. `run` returns p50/p95/p99 and worst-frame breakdowns for
-the driven window.
+- Explore and fly across continuous procedural voxel terrain spanning `-332` to `+664` vertical units, with first-person and third-person camera modes.
+- Paint and erase voxels live across multiple materials with adjustable brush radii (up to 32 units), backed by a sparse edit store that survives brick streaming.
+- Inspect live GPU pool residency, upload ring usage, raster triangle counts, and frame timings in the ImGui overlay.
+- Drive scripted camera runs and collect per-frame CPU/GPU/ownership telemetry over TCP (`VENPOD_AGENT_BRIDGE=1`, port `47820`) or the stdio MCP wrapper (`VENPOD/tools/venpod_mcp/venpod_mcp.py`).
+
+## Where to look in the code
+
+| Area | Path |
+| --- | --- |
+| DX12 RHI & DXC shader cache | `VENPOD/src/Graphics/RHI/` |
+| Renderer, far SVO & mid-mesh pipeline | `VENPOD/src/Graphics/Renderer.cpp`, `FarVoxelOctree.cpp` |
+| Compute & raymarch HLSL shaders | `VENPOD/assets/shaders/Compute/`, `Graphics/PS_Raymarch.hlsl` |
+| Sparse brick pool, paging & streaming | `VENPOD/src/Simulation/SparseVoxelWorld.cpp`, `SparsePageTable.cpp` |
+| Mid-range LOD clipmap & surface extraction | `VENPOD/src/Simulation/SparseClipmap.cpp`, `SparseSurfaceExtractor.cpp` |
+| Brush input & persistent sparse edits | `VENPOD/src/Input/BrushController.cpp`, `Simulation/SparseEditStore.cpp` |
+| Localhost control bridge & MCP wrapper | `VENPOD/src/Tools/AgentBridge.cpp`, `VENPOD/tools/venpod_mcp/venpod_mcp.py` |
 
 ## Controls
 
 | Input | Action |
 | --- | --- |
-| `WASD` | Move |
-| Mouse | Look |
-| `Space` | Jump |
-| Double-tap `Space` | Toggle flight mode |
-| `Space` / `Shift` in flight | Fly up / down |
+| `WASD` / Mouse | Move and look |
+| `Space` / double-tap `Space` | Jump / toggle flight mode (`Space` up, `Shift` down) |
 | `V` | First-person / third-person camera |
-| Left mouse | Paint voxels |
-| Right mouse | Erase voxels |
-| `Q` / `E` | Previous / next material |
-| `[` / `]` | Brush radius |
-| `Tab` | Toggle mouse capture |
-| `Esc` | Pause menu |
+| Left / Right click | Paint / erase voxels |
+| `Q` / `E`, `[` / `]` | Cycle material, adjust brush radius |
+| `Tab` / `Esc` | Toggle mouse capture / pause menu |
 
-## Layout
+## Measured baseline and known limits
 
-```text
-VENPOD/
-  assets/shaders/    HLSL compute + graphics shaders
-  src/Core/          window, timing, app infrastructure
-  src/Graphics/      renderer, DX12 RHI, far SVO, mid-mesh extraction
-  src/Input/         keyboard, mouse, brush input
-  src/Simulation/    voxel world, sparse clipmap, streaming, physics
-  src/UI/            ImGui panels
-  vendor/imgui/      vendored Dear ImGui
-  test/              sparse core test
-```
+Measured on fresh-process 1080p `quality` runs (vsync off, runtime log off, fixed `16.67 ms` dt, 3 repeats):
+
+- Static spawn holds `12.47 ms` p50 / `15.71 ms` p95, and GPU frame time stays `10.9–12.4 ms` (`6.1–7.5 ms` raymarch) across both static and moving scenarios.
+- High-speed flight and rapid yaw remain CPU-bound at `15.3–31.7 ms` p50 (`26.8–61.1 ms` p95) due to surface extraction, staging, and clipmap repair work; structural LOD parent/child handoff and moving-frame 60 fps stabilization are in progress on `venpod-60fps-epic`.
+- HLSL compiles at runtime via DXC into `VENPOD/build/bin/.venpod_shader_cache/`. Warm starts reach the world in `6–14 s`; a cold compile of `PS_Raymarch.hlsl` (324 KB at `-O3`) takes ~5 minutes on one core while a progress window stays responsive.
+- Launching with `VENPOD_AGENT_BRIDGE=1` (via `rebrun_env.ps1 -Env VENPOD_AGENT_BRIDGE=1 -Env VENPOD_VSYNC=0`) gives the bridge exclusive control and suppresses physical mouse/keyboard capture until disconnect.
 
 ## License
 
-MIT. See `LICENSE`.
+MIT. See [LICENSE](LICENSE).
